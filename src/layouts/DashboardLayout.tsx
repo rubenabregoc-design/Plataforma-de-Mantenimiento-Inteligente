@@ -691,30 +691,30 @@ export default function DashboardLayout({
       {/* MODAL DE INFORMACIÓN DEL PLAN ACTUAL */}
       {isPlanModalOpen && (role === 'client' || role === 'tech') && (
         <div
-          className="fixed inset-0 z-[700] bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in"
+          className="fixed inset-0 z-[700] bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 animate-fade-in"
           onClick={() => setIsPlanModalOpen(false)}
         >
           <div
-            className="w-full max-w-lg bg-[#121317] border border-white/10 rounded-[2rem] overflow-hidden shadow-2xl"
+            className="w-full max-w-lg max-h-[88vh] bg-[#121317] border border-white/10 rounded-[1.75rem] overflow-hidden shadow-2xl flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Header */}
+            {/* Header fijo */}
             <div
-              className="p-6 border-b border-white/10 flex items-center justify-between gap-4"
+              className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3 shrink-0"
               style={{ background: `linear-gradient(135deg, ${planColor}18, rgba(18,19,23,0.95))` }}
             >
-              <div className="flex items-center gap-3.5 min-w-0">
+              <div className="flex items-center gap-3 min-w-0">
                 <div
-                  className="w-12 h-12 rounded-2xl flex items-center justify-center border shrink-0 shadow-lg"
+                  className="w-10 h-10 rounded-xl flex items-center justify-center border shrink-0 shadow-lg"
                   style={{ borderColor: `${planColor}45`, background: `${planColor}18`, color: planColor }}
                 >
-                  <PlanBadgeIcon className="w-6 h-6" />
+                  <PlanBadgeIcon className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
-                  <span className="text-[9px] font-black uppercase tracking-widest block" style={{ color: planColor }}>
+                  <span className="text-[9px] font-black uppercase tracking-widest block leading-tight" style={{ color: planColor }}>
                     Tu Plan Actual
                   </span>
-                  <h3 className="text-lg sm:text-xl font-black text-white uppercase tracking-tight truncate">
+                  <h3 className="text-base sm:text-lg font-black text-white uppercase tracking-tight truncate leading-tight">
                     {currentPlanDetails.title}
                   </h3>
                 </div>
@@ -725,19 +725,19 @@ export default function DashboardLayout({
                 className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-[#c8c4d9] hover:text-white transition-all shrink-0"
                 aria-label="Cerrar"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Body */}
-            <div className="p-6 space-y-5">
-              {/* Estado + Precio + Fechas */}
+            {/* Body con scroll limpio */}
+            <div className="p-5 space-y-4 overflow-y-auto custom-scrollbar flex-1">
+              {/* Estado + Precio */}
               <div className="grid grid-cols-2 gap-3">
-                <div className="p-3.5 rounded-2xl bg-[#181920] border border-white/5 space-y-1">
+                <div className="p-3 rounded-2xl bg-[#181920] border border-white/5 space-y-0.5">
                   <span className="text-[9px] font-black uppercase tracking-widest text-[#8a879d] block">Tarifa Mensual</span>
-                  <p className="text-lg font-black text-white">{currentPlanDetails.price}</p>
+                  <p className="text-base sm:text-lg font-black text-white">{currentPlanDetails.price}</p>
                 </div>
-                <div className="p-3.5 rounded-2xl bg-[#181920] border border-white/5 space-y-1">
+                <div className="p-3 rounded-2xl bg-[#181920] border border-white/5 space-y-0.5">
                   <span className="text-[9px] font-black uppercase tracking-widest text-[#8a879d] block">Estado</span>
                   {isGracePeriod ? (
                     <p className="text-xs font-black uppercase text-rose-400 flex items-center gap-1.5">
@@ -759,15 +759,15 @@ export default function DashboardLayout({
 
               {/* Fecha de corte (solo si es plan de pago) */}
               {((role === 'client' && activePlan !== 'plan-free') || (role === 'tech' && activePlan !== 'plan-basic')) && subscription.nextBillingDate && (
-                <div className={`px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-xs ${
+                <div className={`px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
                   isGracePeriod
                     ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
                     : 'bg-white/[0.03] border-white/10 text-[#c8c4d9]'
                 }`}>
-                  <div className="flex items-center gap-2 font-bold">
+                  <div className="flex items-center gap-2 font-bold min-w-0">
                     <Calendar className="w-4 h-4 shrink-0" style={{ color: planColor }} />
-                    <span>
-                      {isGracePeriod ? 'Venció el:' : 'Próximo corte:'}{' '}
+                    <span className="truncate">
+                      {isGracePeriod ? 'Venció:' : 'Próximo corte:'}{' '}
                       <strong className="text-white">
                         {new Date(subscription.nextBillingDate).toLocaleDateString('es-PA', { day: '2-digit', month: 'long', year: 'numeric' })}
                       </strong>
@@ -785,17 +785,17 @@ export default function DashboardLayout({
                 </div>
               )}
 
-              <p className="text-xs text-[#c8c4d9] leading-relaxed">{currentPlanDetails.summary}</p>
+              <p className="text-xs text-[#c8c4d9] leading-snug">{currentPlanDetails.summary}</p>
 
               {/* Beneficios incluidos */}
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 <span className="text-[9px] font-black uppercase tracking-widest text-[#8a879d] block">
                   Beneficios incluidos en tu plan
                 </span>
-                <ul className="space-y-2 bg-[#0d0e12] border border-white/5 rounded-2xl p-4">
+                <ul className="space-y-1.5 bg-[#0d0e12] border border-white/5 rounded-2xl p-3.5">
                   {currentPlanDetails.features.map((feat, idx) => (
-                    <li key={idx} className="flex items-start gap-2.5 text-xs font-semibold text-white/90">
-                      <CheckCircle2 className="w-4 h-4 text-[#52ffac] shrink-0 mt-0.5" />
+                    <li key={idx} className="flex items-start gap-2 text-xs font-semibold text-white/90 leading-snug">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#52ffac] shrink-0 mt-0.5" />
                       <span>{feat}</span>
                     </li>
                   ))}
@@ -805,30 +805,30 @@ export default function DashboardLayout({
               <p className="text-[10px] text-[#8a879d] leading-snug">
                 Nota: Los planes mensuales incluyen <b>3 días de gracia</b> tras la fecha de corte antes de pasar automáticamente al plan base sin borrar tus registros.
               </p>
+            </div>
 
-              {/* Botones */}
-              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
-                {!isHiredCoordinator && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsPlanModalOpen(false);
-                      if (role === 'client') navigateClient('subscriptions');
-                      else if (role === 'tech') navigateTech('subscriptions');
-                    }}
-                    className="flex-1 py-3 px-5 bg-[#5d3cfe] hover:brightness-110 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow-lg shadow-[#5d3cfe]/25 transition-all active:scale-95"
-                  >
-                    {isGracePeriod ? 'Renovar Plan Ahora ➔' : 'Gestionar / Cambiar Plan ➔'}
-                  </button>
-                )}
+            {/* Footer fijo con botones siempre visibles */}
+            <div className="px-5 py-3.5 border-t border-white/10 bg-[#14151a] flex flex-col sm:flex-row gap-2.5 shrink-0">
+              {!isHiredCoordinator && (
                 <button
                   type="button"
-                  onClick={() => setIsPlanModalOpen(false)}
-                  className="py-3 px-5 bg-white/5 hover:bg-white/10 border border-white/10 text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-all"
+                  onClick={() => {
+                    setIsPlanModalOpen(false);
+                    if (role === 'client') navigateClient('subscriptions');
+                    else if (role === 'tech') navigateTech('subscriptions');
+                  }}
+                  className="flex-1 py-2.5 px-4 bg-[#5d3cfe] hover:brightness-110 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow-lg shadow-[#5d3cfe]/25 transition-all active:scale-95"
                 >
-                  Cerrar
+                  {isGracePeriod ? 'Renovar Plan Ahora ➔' : 'Gestionar / Cambiar Plan ➔'}
                 </button>
-              </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsPlanModalOpen(false)}
+                className="py-2.5 px-5 bg-white/5 hover:bg-white/10 border border-white/10 text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-all"
+              >
+                Cerrar
+              </button>
             </div>
           </div>
         </div>
