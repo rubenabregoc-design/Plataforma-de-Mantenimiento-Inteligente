@@ -3,7 +3,14 @@ import React, { useState, useEffect } from 'react';
 import { PayPalScriptProvider, PayPalButtons } from "@paypal/react-paypal-js";
 import GooglePayButton from '@google-pay/button-react';
 import { AnimatePresence } from 'framer-motion';
-import { LocalNotifications } from '@capacitor/local-notifications';
+import {
+  syncLocalMaintenanceNotifications,
+  initNotificationActionListeners,
+  getPendingNotificationNavigation,
+  clearPendingNotificationNavigation,
+  NOTIFICATION_NAV_EVENT,
+  type NotificationNavPayload
+} from './services/pushNotifications';
 import { useAuth } from './context/AuthContext';
 import { useData } from './context/DataContext';
 import { useUI } from './context/UIContext';
@@ -26,6 +33,7 @@ import TechnicianEditProfileModal from './components/TechnicianEditProfileModal'
 import UserProfileEditModal from './components/UserProfileEditModal';
 import SignaturePad from './components/SignaturePad';
 import AssetEngineeringReportModal from './components/AssetEngineeringReportModal';
+import ServiceReportModal from './components/ServiceReportModal';
 import FuelAuditModal from './components/FuelAuditModal';
 import PreTripInspectionModal from './components/PreTripInspectionModal';
 import QuoteModal from './components/QuoteModal';
@@ -57,8 +65,8 @@ import { useAndroidNative } from './hooks/useAndroidNative';
 
 export default function App() {
   const { user, userData, loggedInName, loggedInEmail, isLoggedIn, subscription, logout, role } = useAuth();
-  const { assets, requests, technicians } = useData();
-  const { modals, activeData, closeModal, openModal, closeAllModals, tabs, setTab } = useUI();
+  const { assets, requests, technicians, agenda, isDataLoading } = useData();
+  const { modals, activeData, closeModal, openModal, closeAllModals, tabs, setTab, setFocusedAssetId } = useUI();
   const business = useBusinessLogic();
   const gps = useGpsTracking();
 
@@ -75,6 +83,149 @@ export default function App() {
   const [ratingVal, setRatingVal] = useState(5);
   const [unreadCount, setUnreadCount] = useState(0);
   const [manualSecurityModalOpen, setManualSecurityModalOpen] = useState(false);
+  const [pendingNotifNav, setPendingNotifNav] = useState<NotificationNavPayload | null>(() => getPendingNotificationNavigation());
+
+  // Inicializar listeners de toque (tap) en notificaciones desde el arranque (soporta app cerrada o en segundo plano)
+  useEffect(() => {
+    initNotificationActionListeners();
+    const existing = getPendingNotificationNavigation();
+    if (existing) setPendingNotifNav(existing);
+
+    const handleNotifNav = (ev: Event) => {
+      const detail = (ev as CustomEvent<NotificationNavPayload>).detail;
+      if (detail) setPendingNotifNav(detail);
+    };
+    window.addEventListener(NOTIFICATION_NAV_EVENT, handleNotifNav);
+    return () => window.removeEventListener(NOTIFICATION_NAV_EVENT, handleNotifNav);
+  }, []);
+
+  // Ejecutar navegación al equipo / sección de la notificación una vez cargados los datos
+  useEffect(() => {
+    if (!pendingNotifNav || !isLoggedIn || !role) return;
+
+    const { type, assetId, requestId, agendaId, callRoom, isVoiceOnly } = pendingNotifNav;
+
+    // 1. Llamada o Videollamada entrante
+    if (type === 'call') {
+      closeAllModals();
+      if (role === 'client') setTab('client', 'chat');
+      else if (role === 'tech') setTab('tech', 'chat');
+      if (callRoom) {
+        openModal('videoCall', { videoRoom: callRoom, isVoiceOnly: Boolean(isVoiceOnly) });
+      }
+      clearPendingNotificationNavigation();
+      setPendingNotifNav(null);
+      return;
+    }
+
+    // 2. Mensajes de Chat de una Orden
+    if (type === 'chat') {
+      closeAllModals();
+      if (role === 'client') setTab('client', 'chat');
+      else if (role === 'tech') setTab('tech', 'chat');
+      clearPendingNotificationNavigation();
+      setPendingNotifNav(null);
+      return;
+    }
+
+    // 3. Cotizaciones, Solicitudes y Subastas Abiertas
+    if (type === 'quote' || type === 'request' || type === 'bidding') {
+      closeAllModals();
+      if (role === 'client') setTab('client', 'quotes');
+      else if (role === 'tech') setTab('tech', 'received');
+      else if (role === 'admin') setTab('admin', 'requests');
+      clearPendingNotificationNavigation();
+      setPendingNotifNav(null);
+      return;
+    }
+
+    // 4. Notificación vinculada a un equipo específico (Mantenimiento, SOS, Pre-Viaje)
+    if (assetId) {
+      const targetAsset = assets.find(a => a.id === assetId);
+      if (!targetAsset) {
+        if (isDataLoading) return;
+        clearPendingNotificationNavigation();
+        setPendingNotifNav(null);
+        if (role === 'client') setTab('client', 'dashboard');
+        toast("El equipo de esta notificación ya no se encuentra registrado.", { id: 'notif-nav-toast' });
+        return;
+      }
+
+      closeAllModals();
+      if (role === 'client') {
+        setTab('client', 'dashboard');
+        setFocusedAssetId(targetAsset.id);
+      } else if (role === 'driver') {
+        setTab('driver', 'cockpit');
+        setFocusedAssetId(targetAsset.id);
+      } else {
+        openModal('engineeringReport', { asset: targetAsset });
+      }
+
+      if (type === 'sos') {
+        toast.error(`🚨 ALERTA SOS: ${targetAsset.name}`, { id: 'notif-nav-toast', duration: 6000 });
+      } else {
+        toast.success(`Mostrando equipo: ${targetAsset.name}`, {
+          id: 'notif-nav-toast',
+          icon: '🛠️',
+          duration: 4000
+        });
+      }
+      clearPendingNotificationNavigation();
+      setPendingNotifNav(null);
+      return;
+    }
+
+    // 5. Chat de Despacho de Flota
+    if (type === 'fleet_chat') {
+      closeAllModals();
+      if (role === 'client') setTab('client', 'fleet');
+      else if (role === 'driver') setTab('driver', 'cockpit');
+      clearPendingNotificationNavigation();
+      setPendingNotifNav(null);
+      return;
+    }
+
+    // 6. Citas Agendadas
+    if (agendaId) {
+      closeAllModals();
+      if (role === 'tech') setTab('tech', 'agenda');
+      else if (role === 'client') setTab('client', 'quotes');
+      clearPendingNotificationNavigation();
+      setPendingNotifNav(null);
+      return;
+    }
+
+    // 7. Soporte / Tickets
+    if (type === 'support' && role === 'admin') {
+      closeAllModals();
+      setTab('admin', 'support');
+      clearPendingNotificationNavigation();
+      setPendingNotifNav(null);
+      return;
+    }
+
+    // 8. Facturación / Planes / Retiros
+    if (type === 'billing') {
+      closeAllModals();
+      if (role === 'client') setTab('client', 'subscriptions');
+      else if (role === 'tech') setTab('tech', 'wallet');
+      else if (role === 'admin') setTab('admin', 'finance');
+      clearPendingNotificationNavigation();
+      setPendingNotifNav(null);
+      return;
+    }
+
+    // Fallback si había requestId sin tipo
+    if (requestId) {
+      closeAllModals();
+      if (role === 'client') setTab('client', 'quotes');
+      else if (role === 'tech') setTab('tech', 'received');
+    }
+
+    clearPendingNotificationNavigation();
+    setPendingNotifNav(null);
+  }, [pendingNotifNav, isLoggedIn, role, assets, isDataLoading]);
 
   useEffect(() => {
     const handleOpenSecurity = () => setManualSecurityModalOpen(true);
@@ -82,110 +233,130 @@ export default function App() {
     return () => window.removeEventListener('mantech-open-security', handleOpenSecurity);
   }, []);
 
-  // Listen for notifications unread count
+  // Listen for notifications unread count (sin operador 'in' para evitar rechazos de reglas)
   useEffect(() => {
     if (!isLoggedIn || !user) return;
     const isAdminUser = user.email === 'admin@mantech.com';
-    const qNotif = isAdminUser
-      ? query(collection(db, "notifications"), where("userId", "in", [user.uid, 'admin@mantech.com']), where("read", "==", false))
-      : query(collection(db, "notifications"), where("userId", "==", user.uid), where("read", "==", false));
-    return onSnapshot(
-      qNotif,
-      (snap) => setUnreadCount(snap.size),
-      (err) => {
-        console.warn("Notifications count snapshot error, falling back to simple query:", err);
-        const fallbackQ = query(collection(db, "notifications"), where("userId", "==", user.uid), where("read", "==", false));
-        return onSnapshot(fallbackQ, (snap) => setUnreadCount(snap.size));
-      }
+    let uidUnreadIds = new Set<string>();
+    let adminUnreadIds = new Set<string>();
+
+    const updateTotal = () => {
+      const merged = new Set<string>([...uidUnreadIds, ...adminUnreadIds]);
+      setUnreadCount(merged.size);
+    };
+
+    const unsubs: Array<() => void> = [];
+    const qUid = query(collection(db, "notifications"), where("userId", "==", user.uid), where("read", "==", false));
+    unsubs.push(
+      onSnapshot(
+        qUid,
+        (snap) => {
+          uidUnreadIds = new Set(snap.docs.map(d => d.id));
+          updateTotal();
+        },
+        (err) => console.warn("Notifications count snapshot error:", err)
+      )
     );
+
+    if (isAdminUser) {
+      const qAdmin = query(collection(db, "notifications"), where("userId", "==", "admin@mantech.com"), where("read", "==", false));
+      unsubs.push(
+        onSnapshot(
+          qAdmin,
+          (snap) => {
+            adminUnreadIds = new Set(snap.docs.map(d => d.id));
+            updateTotal();
+          },
+          () => {}
+        )
+      );
+    }
+
+    return () => {
+      unsubs.forEach(fn => fn());
+    };
   }, [isLoggedIn, user]);
 
-  // Motor de Alerta Preventiva Automática (Notificación Nativa en Celular + Web + Centro de Notificaciones)
+  // Respaldo Local Offline en Android/iOS para fechas futuras de mantenimientos y citas
+  // (El motor principal multi-celular corre en Firebase Cloud Functions + FCM)
+  useEffect(() => {
+    if (!isLoggedIn || !user) return;
+    if (assets.length === 0 && agenda.length === 0) return;
+    syncLocalMaintenanceNotifications(assets, agenda).catch(console.warn);
+  }, [isLoggedIn, user, assets, agenda]);
+
+  // Motor de Alerta Preventiva en Tiempo Real (deduplicado con Firebase Functions)
   useEffect(() => {
     if (!isLoggedIn || !user || assets.length === 0) return;
-    const now = Date.now();
-    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
 
-    assets.forEach(async (asset) => {
-      if (!asset.nextMaintenanceDate) return;
-      const dueTime = new Date(`${asset.nextMaintenanceDate}T12:00:00`).getTime();
-      if (isNaN(dueTime)) return;
-      const diffMs = dueTime - now;
+    const now = new Date();
+    const todayIso = new Intl.DateTimeFormat('en-CA', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(now);
+    const [ty, tm, td] = todayIso.split('-').map(Number);
+    const todayUtc = Date.UTC(ty, tm - 1, td);
 
-      // Si falta 1 semana (7 días) o menos, es mañana, es hoy, o venció en los últimos 30 días
-      if (diffMs <= sevenDaysMs && diffMs >= -30 * 24 * 60 * 60 * 1000) {
-        const daysLeft = Math.ceil(diffMs / (24 * 60 * 60 * 1000));
-        const notifId = `maint_${asset.id}_${asset.nextMaintenanceDate}_d${daysLeft}`;
+    const checkUpcomingMaintenances = async () => {
+      for (const asset of assets) {
+        if (!asset.nextMaintenanceDate || asset.status === 'deleted') continue;
+        const match = String(asset.nextMaintenanceDate).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (!match) continue;
+
+        const dueIso = `${match[1]}-${match[2]}-${match[3]}`;
+        const dueUtc = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+        const daysLeft = Math.round((dueUtc - todayUtc) / 86400000);
+
+        // Solo activos dentro de 7 días o vencidos en los últimos 30 días
+        if (daysLeft > 7 || daysLeft < -30) continue;
+
+        const milestone = daysLeft < 0 ? `overdue_${Math.abs(daysLeft)}` : `d${daysLeft}`;
+        // Mismo formato de ID que Firebase Cloud Functions para evitar duplicados
+        const notifId = `fcm_maint_${asset.id}_${dueIso}_${milestone}_${user.uid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 140);
         const sessionKey = `mantech_alerted_${notifId}`;
-        if (sessionStorage.getItem(sessionKey)) return;
+        if (sessionStorage.getItem(sessionKey)) continue;
         sessionStorage.setItem(sessionKey, 'true');
 
         const msgTitle = daysLeft === 1
           ? `⚠️ Mantenimiento Mañana: ${asset.name}`
           : daysLeft === 0
-            ? `🚨 Mantenimiento Hoy: ${asset.name}`
+            ? `🛠️ Mantenimiento Hoy: ${asset.name}`
             : daysLeft < 0
               ? `🔴 Mantenimiento Vencido: ${asset.name}`
-              : `⚠️ Alerta Preventiva: ${asset.name}`;
+              : `📅 Alerta Preventiva (${daysLeft} días): ${asset.name}`;
 
         const msgBody = daysLeft > 1
-          ? `Faltan ${daysLeft} días para el mantenimiento programado de ${asset.name} (${asset.nextMaintenanceDate}).`
+          ? `Faltan ${daysLeft} días para el mantenimiento programado de ${asset.name} (${dueIso}).`
           : daysLeft === 1
-            ? `Mañana es la fecha programada de mantenimiento para ${asset.name} (${asset.nextMaintenanceDate}).`
+            ? `Mañana (${dueIso}) es la fecha programada de mantenimiento para ${asset.name}.`
             : daysLeft === 0
-              ? `Hoy corresponde el mantenimiento preventivo de ${asset.name}.`
-              : `El mantenimiento preventivo de ${asset.name} (${asset.nextMaintenanceDate}) requiere atención.`;
+              ? `Hoy (${dueIso}) corresponde el mantenimiento preventivo de ${asset.name}.`
+              : `El mantenimiento preventivo de ${asset.name} (${dueIso}) lleva ${Math.abs(daysLeft)} día(s) vencido.`;
 
-        // 1. Notificación Nativa Push al Celular (Capacitor)
-        try {
-          const perm = await LocalNotifications.requestPermissions();
-          if (perm.display === 'granted') {
-            const numericId = Math.abs(
-              notifId.split('').reduce((acc, char) => (acc << 5) - acc + char.charCodeAt(0), 0)
-            ) % 100000;
-            await LocalNotifications.schedule({
-              notifications: [
-                {
-                  title: msgTitle,
-                  body: msgBody,
-                  id: numericId || 101,
-                  schedule: { at: new Date(Date.now() + 1000) },
-                  sound: 'beep.wav'
-                }
-              ]
-            });
-          }
-        } catch (localErr) {
-          console.warn("LocalNotifications error:", localErr);
-        }
-
-        // 2. Notificación en Navegador Web
-        try {
-          if ('Notification' in window && Notification.permission === 'granted') {
-            new Notification(msgTitle, { body: msgBody, icon: '/favicon.ico' });
-          }
-        } catch {}
-
-        // 3. Registro en Firestore & Toast
         try {
           const notifRef = doc(db, "notifications", notifId);
           const existing = await getDoc(notifRef);
           if (!existing.exists()) {
+            // Al crear en Firestore sin pushSent, onNotificationCreated envía el Push FCM a todos los celulares
             await setDoc(notifRef, {
               userId: user.uid,
               title: msgTitle,
               body: msgBody,
-              type: 'system',
+              type: 'maintenance',
+              metadata: { assetId: asset.id, dueDate: dueIso, daysLeft: String(daysLeft) },
               createdAt: serverTimestamp(),
               read: false
             });
             toast(msgBody, { icon: '🛠️', duration: 7000 });
           }
         } catch {
-          // Ignorar si ya existe
+          // Ignorar si ya fue creado por la Cloud Function
         }
       }
-    });
+    };
+
+    checkUpcomingMaintenances();
   }, [isLoggedIn, user, assets]);
 
   // --- PLAN LIMITS LOGIC ---
@@ -193,7 +364,7 @@ export default function App() {
     switch(planId) {
       case 'plan-enterprise': return { maxAssets: 9999, fleet: 'full', diag: 'auto', history: 'unlimited' };
       case 'plan-pro': return { maxAssets: 25, fleet: 'lite', diag: 'assisted', history: 50 };
-      case 'plan-basic': return { maxAssets: 10, fleet: 'none', diag: 'manual', history: 10 };
+      case 'plan-basic': return { maxAssets: 10, fleet: 'lite', diag: 'manual', history: 10 };
       case 'plan-free':
       default: return { maxAssets: 5, fleet: 'none', diag: 'manual', history: 5 };
     }
@@ -205,11 +376,16 @@ export default function App() {
   const handleAddAsset = async (data: any) => {
     if (!user) return;
 
-    // LÓGICA DE LÍMITES POR PLAN
-    if (assets.length >= planLimits.maxAssets) {
-       toast.error(`Límite excedido. Su plan actual (${subscription.planId.replace('plan-','').toUpperCase()}) solo permite ${planLimits.maxAssets} activos.`);
-       openModal('subscriptions');
-       return;
+    const editingAsset = activeData.asset && assets.some(a => a.id === activeData.asset!.id)
+      ? activeData.asset
+      : null;
+
+    // LÓGICA DE LÍMITES POR PLAN (solo al crear un nuevo activo, no al editar)
+    if (!editingAsset && assets.length >= planLimits.maxAssets) {
+      toast.error(`Límite excedido. Su plan actual (${subscription.planId.replace('plan-', '').toUpperCase()}) solo permite ${planLimits.maxAssets} activos.`, { id: 'asset-save-toast' });
+      closeModal('asset');
+      if (role === 'client') setTab('client', 'subscriptions');
+      return;
     }
 
     // Limpieza profunda de datos para Firebase (Elimina undefined)
@@ -217,38 +393,43 @@ export default function App() {
     const effectiveOwnerId = userData?.companyId || user.uid;
 
     try {
-      let targetAssetId = activeData.asset ? activeData.asset.id : null;
-      if (activeData.asset) {
-        await AssetService.updateAsset(activeData.asset.id, cleanData);
-        toast.success("Equipo actualizado.");
+      let targetAssetId = editingAsset ? editingAsset.id : null;
+      if (editingAsset) {
+        await AssetService.updateAsset(editingAsset.id, cleanData);
+        toast.success("Equipo actualizado.", { id: 'asset-save-toast' });
       } else {
         const docRef = await AssetService.createAsset({ ...cleanData, clientId: effectiveOwnerId, registeredAt: new Date().toISOString() });
         targetAssetId = docRef.id;
-        toast.success("Equipo registrado.");
+        toast.success("Equipo registrado.", { id: 'asset-save-toast' });
       }
 
-      // Sincronización automática de recordatorios de mantenimiento (Alerta 7 días antes)
+      // Sincronización automática de recordatorios de mantenimiento (respaldado también por Cloud Function)
       if (targetAssetId && cleanData.nextMaintenanceDate) {
-        const dueMs = new Date(`${cleanData.nextMaintenanceDate}T09:00:00`).getTime();
-        const alertMs = dueMs - 7 * 24 * 60 * 60 * 1000;
-        const alertDateIso = !isNaN(alertMs) ? new Date(alertMs).toISOString().split('T')[0] : cleanData.nextMaintenanceDate;
-        const isUrgent = dueMs - Date.now() <= 7 * 24 * 60 * 60 * 1000;
-        await setDoc(doc(db, "reminders", `rem_${targetAssetId}`), {
-          id: `rem_${targetAssetId}`,
-          assetId: targetAssetId,
-          clientId: effectiveOwnerId,
-          title: `Mantenimiento Preventivo: ${cleanData.name || 'Activo'}`,
-          description: `Servicio programado para ${cleanData.name || 'unidad'} ${cleanData.licensePlate ? `(Placa: ${cleanData.licensePlate})` : ''} — Alerta 7 días antes (${alertDateIso})`,
-          dueDate: cleanData.nextMaintenanceDate,
-          alertDate: alertDateIso,
-          status: isUrgent ? 'urgent' : 'pending',
-          type: 'general',
-          updatedAt: serverTimestamp()
-        }, { merge: true });
+        try {
+          const dueMs = new Date(`${cleanData.nextMaintenanceDate}T09:00:00`).getTime();
+          const alertMs = dueMs - 7 * 24 * 60 * 60 * 1000;
+          const alertDateIso = !isNaN(alertMs) ? new Date(alertMs).toISOString().split('T')[0] : cleanData.nextMaintenanceDate;
+          const isUrgent = dueMs - Date.now() <= 7 * 24 * 60 * 60 * 1000;
+          await setDoc(doc(db, "reminders", `rem_${targetAssetId}`), {
+            id: `rem_${targetAssetId}`,
+            assetId: targetAssetId,
+            clientId: effectiveOwnerId,
+            title: `Mantenimiento Preventivo: ${cleanData.name || 'Activo'}`,
+            description: `Servicio programado para ${cleanData.name || 'unidad'} ${cleanData.licensePlate ? `(Placa: ${cleanData.licensePlate})` : ''} — Alerta 7 días antes (${alertDateIso})`,
+            dueDate: cleanData.nextMaintenanceDate,
+            alertDate: alertDateIso,
+            status: isUrgent ? 'urgent' : 'pending',
+            type: 'general',
+            updatedAt: serverTimestamp()
+          }, { merge: true });
+        } catch (remErr) {
+          console.warn("Aviso sincronizando reminder desde cliente:", remErr);
+        }
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error("Firebase Error:", err);
-      toast.error("Error al guardar el activo.");
+      const detail = err?.code ? ` (${err.code})` : '';
+      toast.error(`Error al guardar el activo${detail}.`, { id: 'asset-save-toast' });
     }
     closeModal('asset');
   };
@@ -724,6 +905,14 @@ export default function App() {
             onClose={() => closeModal('engineeringReport')}
             asset={assets.find(a => a.id === activeData.asset?.id) || activeData.asset}
             allAssets={assets}
+          />
+        )}
+
+        {modals.report && activeData.request && (
+          <ServiceReportModal
+            isOpen={modals.report}
+            onClose={() => closeModal('report')}
+            request={requests.find(r => r.id === activeData.request?.id) || activeData.request}
           />
         )}
 

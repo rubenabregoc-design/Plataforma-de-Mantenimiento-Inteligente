@@ -1,11 +1,11 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   X, LayoutDashboard, Search, Bell, HelpCircle, LogOut, Camera,
   Globe, BrainCircuit, ShieldCheck, Store, FileCheck2, FileText,
   Package, Star, MessageSquare, Settings, Inbox, Layers, CalendarDays,
   PieChart, User, DollarSign, Truck, Users, BellRing, Zap, ChevronRight, Headset, Pencil,
-  ClipboardCheck, Fuel, Radio, Navigation
+  ClipboardCheck, Fuel, Radio, Navigation, Crown, Gem, Sparkles, CheckCircle2, Calendar, Clock
 } from 'lucide-react';
 import Logo from '../components/Logo';
 import { useAuth } from '../context/AuthContext';
@@ -31,9 +31,10 @@ export default function DashboardLayout({
   handleUploadAvatar
 }: DashboardLayoutProps) {
   const { t } = useTranslation();
-  const { role, userData, loggedInName, profileImage, logout, subscription } = useAuth();
+  const { role, userData, loggedInName, profileImage, logout, subscription, daysUntilExpiration, graceDaysRemaining } = useAuth();
   const { tabs, setTab, openModal } = useUI();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [isPlanModalOpen, setIsPlanModalOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
 
   const subRole: 'fleet_coordinator' | 'building_coordinator' | null = userData?.subRole || null;
@@ -60,13 +61,28 @@ export default function DashboardLayout({
 
   // --- Plan ---
   const activePlan = subscription.planId || (role === 'tech' ? 'plan-basic' : 'plan-free');
-  const isFree = activePlan === 'plan-free' && !subRole;
+  const isHiredCoordinator = !!subRole && !!userData?.companyId;
+  const isFree = activePlan === 'plan-free' && !isHiredCoordinator;
   const isEmprendedor = activePlan === 'plan-basic';
   const isPro = activePlan === 'plan-pro';
-  const isEnterprise = activePlan === 'plan-enterprise' || !!subRole;
+  const isEnterprise = activePlan === 'plan-enterprise' || isHiredCoordinator;
+  const isGracePeriod = subscription.status === 'grace_period' && role !== 'admin' && role !== 'driver';
   const canAccessFleet = !isFree && !isBuildingCoordinator;
+  const canAccessTeam = isPro || isEnterprise;
   const canAccessAudit = isPro || isEnterprise;
   const canAccessInventory = !isFleetCoordinator;
+
+  // Si un cliente es degradado a Gratis/Emprendedor mientras está en un módulo bloqueado, regresar a Mis Equipos
+  useEffect(() => {
+    if (role !== 'client') return;
+    if (currentClientTab === 'fleet' && !canAccessFleet) {
+      setTab('client', 'dashboard');
+    } else if (currentClientTab === 'audit' && !canAccessAudit) {
+      setTab('client', 'dashboard');
+    } else if (currentClientTab === 'team' && !canAccessTeam) {
+      setTab('client', 'dashboard');
+    }
+  }, [role, currentClientTab, canAccessFleet, canAccessAudit, canAccessTeam, setTab]);
 
   const getPlanInfo = () => {
     if (role === 'admin') {
@@ -75,25 +91,134 @@ export default function DashboardLayout({
     if (role === 'driver') {
       return { label: 'Flota Activa', color: '#f59e0b' };
     }
-    if (isFleetCoordinator) {
+    if (isFleetCoordinator && isHiredCoordinator) {
       return { label: 'Corporativo', color: '#f59e0b' };
     }
-    if (isBuildingCoordinator) {
+    if (isBuildingCoordinator && isHiredCoordinator) {
       return { label: 'Corporativo', color: '#52ffac' };
     }
     if (role === 'tech') {
-      if (activePlan === 'plan-enterprise') return { label: 'Partner Élite', color: '#f59e0b' };
-      if (activePlan === 'plan-pro') return { label: 'Técnico Pro', color: '#c7bfff' };
+      const suffix = isGracePeriod ? ` · Gracia ${graceDaysRemaining ?? 1}d` : '';
+      if (activePlan === 'plan-enterprise') return { label: `Partner Élite${suffix}`, color: isGracePeriod ? '#f43f5e' : '#f59e0b' };
+      if (activePlan === 'plan-pro') return { label: `Técnico Pro${suffix}`, color: isGracePeriod ? '#f43f5e' : '#c7bfff' };
       return { label: 'Estándar', color: '#52ffac' };
     }
     // client
-    if (activePlan === 'plan-enterprise') return { label: 'Corporativo', color: '#f59e0b' };
-    if (activePlan === 'plan-pro') return { label: 'Profesional', color: '#c7bfff' };
-    if (activePlan === 'plan-basic') return { label: 'Emprendedor', color: '#52ffac' };
-    return { label: 'Plan Básico', color: '#8e8d9a' };
+    const suffix = isGracePeriod ? ` · Gracia ${graceDaysRemaining ?? 1}d` : '';
+    if (activePlan === 'plan-enterprise') return { label: `Corporativo${suffix}`, color: isGracePeriod ? '#f43f5e' : '#f59e0b' };
+    if (activePlan === 'plan-pro') return { label: `Profesional${suffix}`, color: isGracePeriod ? '#f43f5e' : '#c7bfff' };
+    if (activePlan === 'plan-basic') return { label: `Emprendedor${suffix}`, color: isGracePeriod ? '#f43f5e' : '#52ffac' };
+    return { label: 'Plan Gratis', color: '#8e8d9a' };
   };
 
   const { label: planLabel, color: planColor } = getPlanInfo();
+
+  const PlanBadgeIcon =
+    activePlan === 'plan-enterprise' || isHiredCoordinator
+      ? Crown
+      : activePlan === 'plan-pro'
+        ? Gem
+        : activePlan === 'plan-basic' && role === 'client'
+          ? Sparkles
+          : ShieldCheck;
+
+  const currentPlanDetails = (() => {
+    if (role === 'tech') {
+      if (activePlan === 'plan-enterprise') {
+        return {
+          title: 'Partner Élite',
+          price: '$99 / mes',
+          summary: 'Nivel máximo para especialistas certificados con comisión mínima y acceso completo a contratos PH.',
+          features: [
+            'Comisión mínima de servicio: 10%',
+            'Retiros prioritarios en 24 horas',
+            'Visibilidad TOP 1 en Marketplace y Radar',
+            'Club de Fidelidad VIP (2.0x puntos)',
+            'Acceso Full a Contratos PH y Sello Gold Master'
+          ]
+        };
+      }
+      if (activePlan === 'plan-pro') {
+        return {
+          title: 'Técnico Pro',
+          price: '$45 / mes',
+          summary: 'Plan intermedio con comisión reducida, retiros rápidos y bonificación de puntos.',
+          features: [
+            'Comisión reducida de servicio: 15%',
+            'Retiros acelerados en 48 horas',
+            'Visibilidad Destacada en Marketplace',
+            'Bono de Fidelidad (1.5x puntos)',
+            'Contratos PH en modo lectura y Sello Certificado'
+          ]
+        };
+      }
+      return {
+        title: 'Técnico Standard',
+        price: '$0 / mes',
+        summary: 'Plan base gratuito para operar en MantechPro Panamá.',
+        features: [
+          'Comisión de servicio estándar: 20%',
+          'Retiros en 5 días hábiles',
+          'Acceso a subastas abiertas generales y Foro Comunidad',
+          'Carnet QR y validación Mantech ID'
+        ]
+      };
+    }
+
+    // client
+    if (activePlan === 'plan-enterprise' || isHiredCoordinator) {
+      return {
+        title: 'Corporativo (Enterprise)',
+        price: '$199 / mes',
+        summary: 'Control operativo total sin límites para empresas, flotas logísticas y edificios (PH).',
+        features: [
+          'Activos, flotas y conductores ILIMITADOS',
+          'Coordinadores ilimitados y Creación en Lote de personal',
+          'Flota GPS completa, Walkie-Talkie y Combustible IA',
+          'Auditoría Mensual Firmada y reportes PDF/Excel',
+          'Mantech Protection (cobertura total y respaldo prioritario)'
+        ]
+      };
+    }
+    if (activePlan === 'plan-pro') {
+      return {
+        title: 'Profesional',
+        price: '$89 / mes',
+        summary: 'Gestión avanzada para pymes con flota, edificios y auditoría de combustible IA.',
+        features: [
+          'Hasta 25 activos registrados (Flota y Equipos)',
+          '1 Supervisor independiente (Flota o Edificio)',
+          'Control de Flota GPS + Auditoría de Combustible IA',
+          'Carga masiva de equipos por Excel y reportes Full',
+          'Diagnóstico IA Predictivo (MDM-V4)'
+        ]
+      };
+    }
+    if (activePlan === 'plan-basic') {
+      return {
+        title: 'Emprendedor',
+        price: '$29 / mes',
+        summary: 'Ideal para pequeños negocios que inician control de flota y mantenimientos.',
+        features: [
+          'Hasta 10 activos registrados',
+          'Módulo Control de Flota, GPS y Pre-Viaje digital',
+          'Alertas preventivas automáticas y técnicos Mantech ID',
+          'Escrow protegido y bóveda de garantías 30 días'
+        ]
+      };
+    }
+    return {
+      title: 'Plan Gratis',
+      price: '$0 / mes',
+      summary: 'Plan base gratuito para gestionar tus equipos esenciales y solicitar técnicos certificados.',
+      features: [
+        'Hasta 5 activos registrados (Equipos o Vehículos)',
+        'Alertas automáticas de mantenimiento preventivo',
+        'Acceso a técnicos verificados Mantech ID y Escrow base',
+        'Bóveda de garantías de 30 días y chat técnico'
+      ]
+    };
+  })();
 
   const roleConfig = isFleetCoordinator
     ? {
@@ -166,10 +291,17 @@ export default function DashboardLayout({
           </div>
         </div>
         <div className="flex items-center gap-1.5 sm:gap-2.5 md:gap-4 shrink-0">
-          {role === 'client' ? (
-            <div className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[9px] md:text-xs font-black uppercase tracking-wider" style={{ borderColor: `${planColor}30`, color: planColor, background: `${planColor}10` }}>
-              <Zap className="w-3 h-3 md:w-3.5 md:h-3.5 fill-current" />{planLabel}
-            </div>
+          {role === 'client' || role === 'tech' ? (
+            <button
+              type="button"
+              onClick={() => setIsPlanModalOpen(true)}
+              className="hidden sm:flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border text-[9px] md:text-xs font-black uppercase tracking-wider hover:brightness-125 active:scale-95 transition-all cursor-pointer"
+              style={{ borderColor: `${planColor}40`, color: planColor, background: `${planColor}12` }}
+              title="Ver detalles de tu plan actual"
+            >
+              <PlanBadgeIcon className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
+              <span>{planLabel}</span>
+            </button>
           ) : (
             <div className={`hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[9px] md:text-xs font-black uppercase tracking-wider ${roleConfig.badgeClass}`}>
               <ShieldCheck className="w-3 h-3 md:w-3.5 md:h-3.5" />{roleConfig.label}
@@ -240,9 +372,16 @@ export default function DashboardLayout({
                 <span className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded border leading-none ${roleConfig.badgeClass}`}>
                   {roleConfig.label}
                 </span>
-                <span className="text-[9px] font-bold uppercase tracking-wider truncate" style={{ color: planColor }}>
+                <button
+                  type="button"
+                  onClick={() => (role === 'client' || role === 'tech') && setIsPlanModalOpen(true)}
+                  className="text-[9px] font-bold uppercase tracking-wider truncate hover:underline text-left flex items-center gap-1"
+                  style={{ color: planColor }}
+                  title="Ver detalles de tu plan"
+                >
+                  <PlanBadgeIcon className="w-2.5 h-2.5 shrink-0" />
                   {planLabel}
-                </span>
+                </button>
               </div>
             </div>
           </div>
@@ -271,7 +410,7 @@ export default function DashboardLayout({
             {role === 'client' && !isFleetCoordinator && !isBuildingCoordinator && (<>
               <SBtn tab="dashboard" icon={LayoutDashboard} label="Mis Equipos" nav={navigateClient} cur={currentClientTab} />
               {canAccessFleet && <SBtn tab="fleet" icon={Globe} label="Mi Flota" nav={navigateClient} cur={currentClientTab} />}
-              <SBtn tab="team" icon={Users} label="Mi Personal" nav={navigateClient} cur={currentClientTab} />
+              {canAccessTeam && <SBtn tab="team" icon={Users} label="Mi Personal" nav={navigateClient} cur={currentClientTab} />}
               <SBtn tab="ai" icon={BrainCircuit} label="Diagnóstico" nav={navigateClient} cur={currentClientTab} />
               <SBtn tab="warranties" icon={ShieldCheck} label="Garantías" nav={navigateClient} cur={currentClientTab} />
               <SBtn tab="marketplace" icon={Store} label="Técnicos" nav={navigateClient} cur={currentClientTab} />
@@ -461,7 +600,7 @@ export default function DashboardLayout({
                 <>
                   <div className="grid grid-cols-4 gap-1.5 mb-1.5">
                     <STile tab="dashboard" icon={LayoutDashboard} label="Equipos" nav={navigateClient} cur={currentClientTab} />
-                    <STile tab="team" icon={Users} label="Personal" nav={navigateClient} cur={currentClientTab} color="#52ffac" />
+                    {canAccessTeam && <STile tab="team" icon={Users} label="Personal" nav={navigateClient} cur={currentClientTab} color="#52ffac" />}
                     <STile tab="ai" icon={BrainCircuit} label="Diagnóstico" nav={navigateClient} cur={currentClientTab} color="#52ffac" />
                     <STile tab="warranties" icon={ShieldCheck} label="Garantías" nav={navigateClient} cur={currentClientTab} />
                   </div>
@@ -544,6 +683,152 @@ export default function DashboardLayout({
                 <div className="flex items-center gap-3"><LogOut className="w-4 h-4" /><span className="text-[11px] font-black uppercase tracking-widest">{t('exit', 'Cerrar Sesión')}</span></div>
                 <ChevronRight className="w-4 h-4 opacity-30" />
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL DE INFORMACIÓN DEL PLAN ACTUAL */}
+      {isPlanModalOpen && (role === 'client' || role === 'tech') && (
+        <div
+          className="fixed inset-0 z-[700] bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in"
+          onClick={() => setIsPlanModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg bg-[#121317] border border-white/10 rounded-[2rem] overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div
+              className="p-6 border-b border-white/10 flex items-center justify-between gap-4"
+              style={{ background: `linear-gradient(135deg, ${planColor}18, rgba(18,19,23,0.95))` }}
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div
+                  className="w-12 h-12 rounded-2xl flex items-center justify-center border shrink-0 shadow-lg"
+                  style={{ borderColor: `${planColor}45`, background: `${planColor}18`, color: planColor }}
+                >
+                  <PlanBadgeIcon className="w-6 h-6" />
+                </div>
+                <div className="min-w-0">
+                  <span className="text-[9px] font-black uppercase tracking-widest block" style={{ color: planColor }}>
+                    Tu Plan Actual
+                  </span>
+                  <h3 className="text-lg sm:text-xl font-black text-white uppercase tracking-tight truncate">
+                    {currentPlanDetails.title}
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsPlanModalOpen(false)}
+                className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-[#c8c4d9] hover:text-white transition-all shrink-0"
+                aria-label="Cerrar"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="p-6 space-y-5">
+              {/* Estado + Precio + Fechas */}
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3.5 rounded-2xl bg-[#181920] border border-white/5 space-y-1">
+                  <span className="text-[9px] font-black uppercase tracking-widest text-[#8a879d] block">Tarifa Mensual</span>
+                  <p className="text-lg font-black text-white">{currentPlanDetails.price}</p>
+                </div>
+                <div className="p-3.5 rounded-2xl bg-[#181920] border border-white/5 space-y-1">
+                  <span className="text-[9px] font-black uppercase tracking-widest text-[#8a879d] block">Estado</span>
+                  {isGracePeriod ? (
+                    <p className="text-xs font-black uppercase text-rose-400 flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 shrink-0" /> Gracia ({graceDaysRemaining ?? 1}d)
+                    </p>
+                  ) : subscription.status === 'pending_payment_verification' ? (
+                    <p className="text-xs font-black uppercase text-amber-400 flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 shrink-0" /> Verificando Pago
+                    </p>
+                  ) : subscription.status === 'expired' && subscription.previousPlanId ? (
+                    <p className="text-xs font-black uppercase text-amber-300">Degradado a Base</p>
+                  ) : (
+                    <p className="text-xs font-black uppercase text-[#52ffac] flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> Activo
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Fecha de corte (solo si es plan de pago) */}
+              {((role === 'client' && activePlan !== 'plan-free') || (role === 'tech' && activePlan !== 'plan-basic')) && subscription.nextBillingDate && (
+                <div className={`px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-xs ${
+                  isGracePeriod
+                    ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                    : 'bg-white/[0.03] border-white/10 text-[#c8c4d9]'
+                }`}>
+                  <div className="flex items-center gap-2 font-bold">
+                    <Calendar className="w-4 h-4 shrink-0" style={{ color: planColor }} />
+                    <span>
+                      {isGracePeriod ? 'Venció el:' : 'Próximo corte:'}{' '}
+                      <strong className="text-white">
+                        {new Date(subscription.nextBillingDate).toLocaleDateString('es-PA', { day: '2-digit', month: 'long', year: 'numeric' })}
+                      </strong>
+                    </span>
+                  </div>
+                  {isGracePeriod ? (
+                    <span className="text-[10px] font-black uppercase text-rose-400 shrink-0">
+                      Quedan {graceDaysRemaining ?? 1}d
+                    </span>
+                  ) : daysUntilExpiration !== null && daysUntilExpiration >= 0 ? (
+                    <span className="text-[10px] font-black uppercase text-[#52ffac] shrink-0">
+                      {daysUntilExpiration} días
+                    </span>
+                  ) : null}
+                </div>
+              )}
+
+              <p className="text-xs text-[#c8c4d9] leading-relaxed">{currentPlanDetails.summary}</p>
+
+              {/* Beneficios incluidos */}
+              <div className="space-y-2">
+                <span className="text-[9px] font-black uppercase tracking-widest text-[#8a879d] block">
+                  Beneficios incluidos en tu plan
+                </span>
+                <ul className="space-y-2 bg-[#0d0e12] border border-white/5 rounded-2xl p-4">
+                  {currentPlanDetails.features.map((feat, idx) => (
+                    <li key={idx} className="flex items-start gap-2.5 text-xs font-semibold text-white/90">
+                      <CheckCircle2 className="w-4 h-4 text-[#52ffac] shrink-0 mt-0.5" />
+                      <span>{feat}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <p className="text-[10px] text-[#8a879d] leading-snug">
+                Nota: Los planes mensuales incluyen <b>3 días de gracia</b> tras la fecha de corte antes de pasar automáticamente al plan base sin borrar tus registros.
+              </p>
+
+              {/* Botones */}
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                {!isHiredCoordinator && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsPlanModalOpen(false);
+                      if (role === 'client') navigateClient('subscriptions');
+                      else if (role === 'tech') navigateTech('subscriptions');
+                    }}
+                    className="flex-1 py-3 px-5 bg-[#5d3cfe] hover:brightness-110 text-white rounded-xl text-[10px] font-black uppercase tracking-widest shadow-lg shadow-[#5d3cfe]/25 transition-all active:scale-95"
+                  >
+                    {isGracePeriod ? 'Renovar Plan Ahora ➔' : 'Gestionar / Cambiar Plan ➔'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsPlanModalOpen(false)}
+                  className="py-3 px-5 bg-white/5 hover:bg-white/10 border border-white/10 text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-all"
+                >
+                  Cerrar
+                </button>
+              </div>
             </div>
           </div>
         </div>

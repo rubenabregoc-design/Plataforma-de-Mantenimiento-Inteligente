@@ -7,10 +7,19 @@ interface SubscriptionModuleProps {
   onUpgrade: (planId: string) => void;
   onNavigate?: (tab: string) => void;
   role?: 'client' | 'tech';
+  daysUntilExpiration?: number | null;
+  graceDaysRemaining?: number | null;
 }
 
-export default function SubscriptionModule({ subscription, onUpgrade, onNavigate, role = 'client' }: SubscriptionModuleProps) {
+export default function SubscriptionModule({ subscription, onUpgrade, onNavigate, role = 'client', daysUntilExpiration = null, graceDaysRemaining = null }: SubscriptionModuleProps) {
   const activePlanId = subscription.planId;
+  const basePlanId = role === 'tech' ? 'plan-basic' : 'plan-free';
+  const isPaidActive = activePlanId !== basePlanId;
+  const isGracePeriod = subscription.status === 'grace_period' && isPaidActive;
+  const isDowngraded = subscription.status === 'expired' && Boolean(subscription.previousPlanId);
+  const formattedNextBilling = subscription.nextBillingDate
+    ? new Date(subscription.nextBillingDate).toLocaleDateString('es-PA', { day: '2-digit', month: 'short', year: 'numeric' })
+    : null;
 
   const clientPlans = [
     {
@@ -163,6 +172,56 @@ export default function SubscriptionModule({ subscription, onUpgrade, onNavigate
         </div>
       )}
 
+      {isGracePeriod && (
+        <div className="bg-rose-500/15 border border-rose-500/40 p-6 rounded-[2rem] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6 shadow-2xl">
+          <div className="flex items-center gap-4">
+            <div className="w-12 h-12 bg-rose-600 text-white rounded-2xl flex items-center justify-center shadow-lg shadow-rose-600/30 shrink-0">
+              <ShieldAlert className="w-6 h-6 animate-pulse" />
+            </div>
+            <div>
+              <h4 className="text-sm font-black text-white uppercase tracking-tight">
+                Período de Gracia Activo — {graceDaysRemaining ?? 1} {(graceDaysRemaining ?? 1) === 1 ? 'día restante' : 'días restantes'}
+              </h4>
+              <p className="text-[10px] text-rose-300 font-bold uppercase tracking-wider mt-1">
+                Tu ciclo mensual venció. Renueva antes de que finalicen los 3 días de gracia o tu cuenta pasará automáticamente a {role === 'tech' ? 'Técnico Standard (20% comisión)' : 'Plan Gratis (máx. 5 activos)'}.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => onUpgrade(activePlanId)}
+            className="px-6 py-3 bg-rose-600 text-white rounded-xl text-[10px] font-black uppercase tracking-widest hover:brightness-110 transition-all shadow-lg shrink-0"
+          >
+            Renovar Plan Ahora ➔
+          </button>
+        </div>
+      )}
+
+      {isDowngraded && !isPaidActive && (
+        <div className="bg-amber-500/10 border border-amber-500/30 p-6 rounded-[2rem] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6 shadow-xl">
+          <div className="flex items-center gap-4">
+            <div className="w-12 h-12 bg-amber-500/20 text-amber-400 border border-amber-500/30 rounded-2xl flex items-center justify-center shrink-0">
+              <Clock className="w-6 h-6" />
+            </div>
+            <div>
+              <h4 className="text-sm font-black text-white uppercase tracking-tight">
+                Suscripción Degradada a {role === 'tech' ? 'Técnico Standard' : 'Plan Gratis'}
+              </h4>
+              <p className="text-[10px] text-amber-200/80 font-bold mt-1">
+                Transcurrieron los 3 días de gracia sin renovación. Tus datos y equipos registrados permanecen seguros; reactiva tu plan anterior cuando desees.
+              </p>
+            </div>
+          </div>
+          {subscription.previousPlanId && (
+            <button
+              onClick={() => onUpgrade(subscription.previousPlanId!)}
+              className="px-6 py-3 bg-[#5d3cfe] text-white rounded-xl text-[10px] font-black uppercase tracking-widest hover:brightness-110 transition-all shadow-lg shrink-0"
+            >
+              Reactivar {plans.find(p => p.id === subscription.previousPlanId)?.name || 'Plan'} ➔
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="bg-gradient-to-br from-[#1c1d21] to-[#121317] border border-[#2a2b2f] rounded-[2rem] p-8 md:p-12 flex flex-col md:flex-row items-center gap-10 shadow-2xl relative overflow-hidden">
         <div className="absolute top-0 right-0 w-[400px] h-[400px] bg-[#5d3cfe]/5 rounded-full blur-[100px]"></div>
         <div className="w-24 h-24 rounded-[2rem] bg-[#5d3cfe] text-white flex items-center justify-center shadow-xl shadow-[#5d3cfe]/20 border-2 border-white/10 shrink-0">
@@ -170,16 +229,41 @@ export default function SubscriptionModule({ subscription, onUpgrade, onNavigate
         </div>
         <div className="flex-1 space-y-4 text-center md:text-left">
           <div className="flex flex-wrap items-center justify-center md:justify-start gap-2">
-            <div className="inline-flex items-center gap-2 px-3 py-1 bg-[#52ffac]/10 border border-[#52ffac]/20 rounded-full">
-              <div className="w-1.5 h-1.5 rounded-full bg-[#52ffac] animate-pulse"></div>
-              <span className="text-[9px] font-black uppercase tracking-widest text-[#52ffac]">Cuenta Activa</span>
-            </div>
+            {isGracePeriod ? (
+              <div className="inline-flex items-center gap-2 px-3 py-1 bg-rose-500/15 border border-rose-500/30 rounded-full">
+                <div className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping"></div>
+                <span className="text-[9px] font-black uppercase tracking-widest text-rose-400">
+                  Período de Gracia · Quedan {graceDaysRemaining ?? 1} {(graceDaysRemaining ?? 1) === 1 ? 'día' : 'días'}
+                </span>
+              </div>
+            ) : subscription.status === 'pending_payment_verification' ? (
+              <div className="inline-flex items-center gap-2 px-3 py-1 bg-amber-500/15 border border-amber-500/30 rounded-full">
+                <div className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></div>
+                <span className="text-[9px] font-black uppercase tracking-widest text-amber-400">Pago en Verificación</span>
+              </div>
+            ) : isDowngraded && !isPaidActive ? (
+              <div className="inline-flex items-center gap-2 px-3 py-1 bg-white/5 border border-white/15 rounded-full">
+                <div className="w-1.5 h-1.5 rounded-full bg-amber-400"></div>
+                <span className="text-[9px] font-black uppercase tracking-widest text-amber-300">Plan Base ({role === 'tech' ? 'Standard' : 'Gratis'})</span>
+              </div>
+            ) : (
+              <div className="inline-flex items-center gap-2 px-3 py-1 bg-[#52ffac]/10 border border-[#52ffac]/20 rounded-full">
+                <div className="w-1.5 h-1.5 rounded-full bg-[#52ffac] animate-pulse"></div>
+                <span className="text-[9px] font-black uppercase tracking-widest text-[#52ffac]">Cuenta Activa</span>
+              </div>
+            )}
+            {isPaidActive && formattedNextBilling && (
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-white/5 border border-white/10 rounded-full text-[9px] font-bold uppercase tracking-wider text-[#c8c4d9]">
+                <Calendar className="w-3 h-3 text-[#5d3cfe]" />
+                {isGracePeriod ? `Venció el ${formattedNextBilling}` : `Próximo corte: ${formattedNextBilling}`}
+              </div>
+            )}
           </div>
           <h2 className="text-3xl font-black text-white uppercase tracking-tight leading-none">Membresía {role === 'tech' ? 'Especialista' : 'Corporativa'}</h2>
           <p className="text-[#c8c4d9] max-w-lg font-medium italic">
             {role === 'tech'
-              ? 'Potencia tu rentabilidad técnica recibiendo más contratos con comisiones mínimas.'
-              : 'Blindaje tecnológico y control operativo total sobre sus activos críticos en Panamá.'}
+              ? 'Potencia tu rentabilidad técnica recibiendo más contratos con comisiones mínimas. Incluye 3 días de gracia tras vencimiento antes de volver a Standard.'
+              : 'Blindaje tecnológico y control operativo total sobre sus activos críticos en Panamá. Incluye 3 días de gracia tras vencimiento antes de pasar a Plan Gratis.'}
           </p>
         </div>
       </div>
@@ -236,16 +320,22 @@ export default function SubscriptionModule({ subscription, onUpgrade, onNavigate
         </div>
       )}
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 pt-6">
-        {plans.map((plan) => (
+      <div className={`grid grid-cols-1 sm:grid-cols-2 ${role === 'tech' ? 'lg:grid-cols-3' : 'lg:grid-cols-4'} gap-6 pt-6`}>
+        {plans.map((plan) => {
+          const isCurrent = activePlanId === plan.id;
+          const isPendingThis = subscription.status === 'pending_payment_verification' && subscription.pendingPlanId === plan.id;
+          const canRenewCurrent = isCurrent && Number(plan.price) > 0 && !isPendingThis && (isGracePeriod || (daysUntilExpiration !== null && daysUntilExpiration <= 3));
+          return (
           <div key={plan.id} className={`p-6 sm:p-8 flex flex-col transition-all relative group bg-[#121317] rounded-[1.5rem] sm:rounded-[2rem] border ${
-            activePlanId === plan.id ? 'border-[#5d3cfe] shadow-2xl ring-1 ring-[#5d3cfe]/30' : 'border-[#2a2b2f] hover:border-[#5d3cfe]/30 shadow-lg'
+            isCurrent ? (isGracePeriod ? 'border-rose-500 shadow-2xl ring-1 ring-rose-500/30' : 'border-[#5d3cfe] shadow-2xl ring-1 ring-[#5d3cfe]/30') : 'border-[#2a2b2f] hover:border-[#5d3cfe]/30 shadow-lg'
           }`}>
-            {activePlanId === plan.id && (
-              <div className="absolute top-0 left-1/2 -translate-x-1/2 -translate-y-1/2 px-4 py-1.5 bg-[#5d3cfe] text-white text-[9px] font-black uppercase rounded-full shadow-xl border border-white/10 tracking-widest z-20">Plan Actual</div>
+            {isCurrent && (
+              <div className={`absolute top-0 left-1/2 -translate-x-1/2 -translate-y-1/2 px-4 py-1.5 text-white text-[9px] font-black uppercase rounded-full shadow-xl border border-white/10 tracking-widest z-20 ${isGracePeriod ? 'bg-rose-600' : 'bg-[#5d3cfe]'}`}>
+                {isGracePeriod ? 'En Gracia' : 'Plan Actual'}
+              </div>
             )}
             <div className="mb-8">
-              <div className={`w-12 h-12 rounded-xl flex items-center justify-center mb-6 transition-all ${activePlanId === plan.id ? 'bg-[#5d3cfe] text-white' : 'bg-[#1c1d21] text-[#474556] group-hover:bg-[#5d3cfe]/20 group-hover:text-[#c7bfff]'}`}>
+              <div className={`w-12 h-12 rounded-xl flex items-center justify-center mb-6 transition-all ${isCurrent ? 'bg-[#5d3cfe] text-white' : 'bg-[#1c1d21] text-[#474556] group-hover:bg-[#5d3cfe]/20 group-hover:text-[#c7bfff]'}`}>
                  <plan.icon className="w-6 h-6" />
               </div>
               <h4 className="text-sm font-black text-[#c8c4d9] uppercase tracking-[0.2em]">{plan.name}</h4>
@@ -264,27 +354,32 @@ export default function SubscriptionModule({ subscription, onUpgrade, onNavigate
             </ul>
             <button
               onClick={() => {
-                if (activePlanId !== plan.id) {
+                if (!isCurrent || canRenewCurrent) {
                   onUpgrade(plan.id);
                 }
               }}
-              disabled={activePlanId === plan.id || (subscription.status === 'pending_payment_verification' && subscription.pendingPlanId === plan.id)}
+              disabled={(isCurrent && !canRenewCurrent) || isPendingThis}
               className={`w-full py-4 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${
-                activePlanId === plan.id
-                  ? 'bg-[#1c1d21] text-[#52ffac] border border-[#52ffac]/40 cursor-default shadow-inner'
-                  : subscription.pendingPlanId === plan.id && subscription.status === 'pending_payment_verification'
-                    ? 'bg-amber-500/10 text-amber-500 border border-amber-500/40 cursor-wait'
-                    : 'bg-[#5d3cfe] text-white hover:brightness-110 shadow-lg'
+                canRenewCurrent
+                  ? 'bg-rose-600 text-white hover:brightness-110 shadow-lg shadow-rose-600/20'
+                  : isCurrent
+                    ? 'bg-[#1c1d21] text-[#52ffac] border border-[#52ffac]/40 cursor-default shadow-inner'
+                    : isPendingThis
+                      ? 'bg-amber-500/10 text-amber-500 border border-amber-500/40 cursor-wait'
+                      : 'bg-[#5d3cfe] text-white hover:brightness-110 shadow-lg'
               }`}
             >
-              {activePlanId === plan.id
-                ? '✓ Plan Actual (Activo)'
-                : (subscription.pendingPlanId === plan.id && subscription.status === 'pending_payment_verification')
-                  ? '⏳ Verificación Pendiente'
-                  : (Number(plan.price) === 0 ? 'Retornar a Base' : 'Mejorar Ahora')}
+              {canRenewCurrent
+                ? '↻ Renovar Plan Ahora'
+                : isCurrent
+                  ? '✓ Plan Actual (Activo)'
+                  : isPendingThis
+                    ? '⏳ Verificación Pendiente'
+                    : (Number(plan.price) === 0 ? 'Retornar a Base' : 'Mejorar Ahora')}
             </button>
           </div>
-        ))}
+          );
+        })}
       </div>
 
       <div className="pt-14 space-y-10 pb-20">
@@ -315,14 +410,22 @@ export default function SubscriptionModule({ subscription, onUpgrade, onNavigate
             <p className="text-[10px] text-[#8a879d] font-black uppercase tracking-[0.3em]">Exigencia técnica y herramientas destacadas para {role === 'tech' ? 'Especialistas' : 'Empresas y Flotas'}</p>
          </div>
          <div className="bg-[#121317] border border-[#2a2b2f] rounded-[2rem] sm:rounded-[3rem] shadow-2xl overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[900px]">
+            <table className={`w-full text-left border-collapse ${role === 'tech' ? 'min-w-[700px]' : 'min-w-[900px]'}`}>
                <thead>
                   <tr className="bg-[#1c1d21] border-b border-[#2a2b2f]">
                      <th className="p-6 sm:p-8 text-[10px] font-black text-white uppercase tracking-widest">Herramienta / Funcionalidad</th>
-                     <th className="p-6 sm:p-8 text-center text-[10px] font-black text-[#c8c4d9] uppercase tracking-widest">Gratis</th>
-                     <th className="p-6 sm:p-8 text-center text-[10px] font-black text-white uppercase tracking-widest bg-white/5">Emprendedor</th>
-                     <th className="p-6 sm:p-8 text-center text-[10px] font-black text-[#5d3cfe] uppercase tracking-widest bg-[#5d3cfe]/5">Profesional</th>
-                     <th className="p-6 sm:p-8 text-center text-[10px] font-black text-amber-500 uppercase tracking-widest">Enterprise</th>
+                     {role === 'client' && (
+                       <th className="p-6 sm:p-8 text-center text-[10px] font-black text-[#c8c4d9] uppercase tracking-widest">Gratis</th>
+                     )}
+                     <th className="p-6 sm:p-8 text-center text-[10px] font-black text-white uppercase tracking-widest bg-white/5">
+                       {role === 'tech' ? 'Técnico Standard ($0)' : 'Emprendedor'}
+                     </th>
+                     <th className="p-6 sm:p-8 text-center text-[10px] font-black text-[#5d3cfe] uppercase tracking-widest bg-[#5d3cfe]/5">
+                       {role === 'tech' ? 'Técnico Pro ($45)' : 'Profesional'}
+                     </th>
+                     <th className="p-6 sm:p-8 text-center text-[10px] font-black text-amber-500 uppercase tracking-widest">
+                       {role === 'tech' ? 'Partner Élite ($99)' : 'Enterprise'}
+                     </th>
                   </tr>
                </thead>
                <tbody className="text-xs font-bold text-[#e3e2e8]">
@@ -339,9 +442,11 @@ export default function SubscriptionModule({ subscription, onUpgrade, onNavigate
                              </div>
                           </div>
                        </td>
-                       <td className="p-6 sm:p-8 text-center opacity-80 font-black">
-                         {role === 'client' ? (row.g || 'Hasta 5') : '---'}
-                       </td>
+                       {role === 'client' && (
+                         <td className="p-6 sm:p-8 text-center opacity-80 font-black">
+                           {row.g || 'Hasta 5'}
+                         </td>
+                       )}
                        <td className="p-6 sm:p-8 text-center text-white bg-white/5 font-black">{row.b}</td>
                        <td className="p-6 sm:p-8 text-center text-white bg-[#5d3cfe]/5 font-black">{row.p}</td>
                        <td className="p-6 sm:p-8 text-center text-amber-400 font-black">{row.e}</td>

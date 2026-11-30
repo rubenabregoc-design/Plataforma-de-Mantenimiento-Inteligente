@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Zap, Package, MessageSquare, Calendar, MapPin, ChevronRight, Clock, FileText, Navigation, Wrench, BellRing, Gavel, ShieldAlert,
-  Check, Trash2, CheckCircle2, AlertTriangle, Pencil, Star, DollarSign, Plus, Inbox, Layers, PieChart, ShieldCheck, Download, ListChecks
+  Check, Trash2, CheckCircle2, AlertTriangle, Pencil, Star, DollarSign, Plus, Inbox, Layers, PieChart, ShieldCheck, Download, ListChecks, Lock, Building2, Eye
 } from 'lucide-react';
 import { doc, updateDoc, collection, addDoc, serverTimestamp, query, where, orderBy, onSnapshot } from 'firebase/firestore';
 import { db } from '../../firebase';
@@ -27,7 +27,7 @@ import { useBusinessLogic } from '../../hooks/useBusinessLogic';
 
 export default function TechDashboard() {
   const { t, i18n } = useTranslation();
-  const { user, loggedInName, userData, subscription, logout, daysUntilExpiration } = useAuth();
+  const { user, loggedInName, userData, subscription, logout, daysUntilExpiration, graceDaysRemaining } = useAuth();
   const { requests, agenda, technicians, inventory, assets } = useData();
   const { tabs, setTab, openModal } = useUI();
   const business = useBusinessLogic();
@@ -52,6 +52,7 @@ export default function TechDashboard() {
   const [activeChatRequestId, setActiveChatRequestId] = useState<string | null>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [proofOfWorkRequestId, setProofOfWorkRequestId] = useState<string | null>(null);
+  const [bidDrafts, setBidDrafts] = useState<Record<string, { price: string; notes: string }>>({});
 
   const requestsWithChat = requests.filter(r => r.techId === techProfile.id && ['accepted', 'executing', 'completed', 'rated', 'disputed'].includes(r.status));
 
@@ -136,9 +137,19 @@ export default function TechDashboard() {
         wallet: updatedWallet
       });
 
+      const activeTechPlan = techProfile.plan || (subscription.planId === 'plan-enterprise' ? 'enterprise' : subscription.planId === 'plan-pro' ? 'pro' : 'basic');
+      const slaMeta = activeTechPlan === 'enterprise'
+        ? { priority: '24h', label: '24 HORAS (Partner Élite)' }
+        : activeTechPlan === 'pro'
+          ? { priority: '48h', label: '48 HORAS (Técnico Pro)' }
+          : { priority: '5d', label: '5 DÍAS HÁBILES (Standard)' };
+
       await addDoc(collection(db, "payouts"), {
         techId: idToUse,
         techName: techProfile.name || loggedInName,
+        techPlan: activeTechPlan,
+        slaPriority: slaMeta.priority,
+        slaLabel: slaMeta.label,
         amount,
         status: 'pending',
         bankName: currentWallet.bankName || '',
@@ -182,23 +193,71 @@ export default function TechDashboard() {
 
   return (
     <div className="space-y-12 animate-fade-in">
-      {/* Alerta de Facturación Próxima (Especialista) */}
-      {daysUntilExpiration !== null && daysUntilExpiration <= 3 && daysUntilExpiration >= 0 && subscription.planId !== 'plan-basic' && (
-        <div className="bg-rose-500/10 border border-rose-500/30 p-5 rounded-[2rem] flex items-center justify-between gap-6 shadow-2xl animate-pulse">
+      {/* Banner Período de Gracia (Especialista) */}
+      {subscription.status === 'grace_period' && subscription.planId !== 'plan-basic' && (
+        <div className="bg-rose-600/15 border border-rose-500/40 p-5 rounded-[2rem] flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xl">
            <div className="flex items-center gap-4">
-              <div className="w-12 h-12 bg-rose-600 rounded-2xl flex items-center justify-center text-white shadow-lg shadow-rose-600/20">
+              <div className="w-12 h-12 bg-rose-600 rounded-2xl flex items-center justify-center text-white shadow-lg shadow-rose-600/30 shrink-0">
+                 <ShieldAlert className="w-6 h-6 animate-pulse" />
+              </div>
+              <div>
+                 <h4 className="text-sm font-black text-white uppercase tracking-tight">
+                   Período de Gracia — {graceDaysRemaining ?? 1} {(graceDaysRemaining ?? 1) === 1 ? 'día restante' : 'días restantes'}
+                 </h4>
+                 <p className="text-[10px] text-rose-300 font-bold uppercase tracking-wider mt-1">
+                    Tu mensualidad venció. Si no renuevas en 3 días de gracia volverás a Técnico Standard (comisión 20%, sin multiplicador de puntos).
+                 </p>
+              </div>
+           </div>
+           <button
+             onClick={() => setTab('tech', 'subscriptions')}
+             className="px-6 py-3 bg-rose-600 text-white rounded-xl text-[9px] font-black uppercase tracking-widest hover:brightness-110 transition-all shadow-lg shrink-0"
+           >
+              Renovar Acceso ➔
+           </button>
+        </div>
+      )}
+
+      {/* Banner Especialista Degradado a Standard */}
+      {subscription.status === 'expired' && subscription.planId === 'plan-basic' && subscription.previousPlanId && (
+        <div className="bg-amber-500/10 border border-amber-500/30 p-5 rounded-[2rem] flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xl">
+           <div className="flex items-center gap-4">
+              <div className="w-12 h-12 bg-amber-500/20 border border-amber-500/30 rounded-2xl flex items-center justify-center text-amber-400 shrink-0">
+                 <Clock className="w-6 h-6" />
+              </div>
+              <div>
+                 <h4 className="text-sm font-black text-white uppercase tracking-tight">Perfil Degradado a Técnico Standard</h4>
+                 <p className="text-[10px] text-amber-200/80 font-bold mt-1">
+                    Finalizó tu período de gracia de 3 días. Tu comisión actual es 20%; reactiva tu plan Pro o Élite cuando gustes.
+                 </p>
+              </div>
+           </div>
+           <button
+             onClick={() => setTab('tech', 'subscriptions')}
+             className="px-6 py-3 bg-[#5d3cfe] text-white rounded-xl text-[9px] font-black uppercase tracking-widest hover:brightness-110 transition-all shadow-lg shrink-0"
+           >
+              Reactivar Plan ➔
+           </button>
+        </div>
+      )}
+
+      {/* Alerta de Facturación Próxima (Especialista) */}
+      {subscription.status === 'active' && daysUntilExpiration !== null && daysUntilExpiration <= 3 && daysUntilExpiration >= 0 && subscription.planId !== 'plan-basic' && (
+        <div className="bg-rose-500/10 border border-rose-500/30 p-5 rounded-[2rem] flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xl animate-pulse">
+           <div className="flex items-center gap-4">
+              <div className="w-12 h-12 bg-rose-600 rounded-2xl flex items-center justify-center text-white shadow-lg shadow-rose-600/20 shrink-0">
                  <ShieldAlert className="w-6 h-6" />
               </div>
               <div>
                  <h4 className="text-sm font-black text-white uppercase tracking-tight">Suscripción Técnica por Expirar</h4>
-                 <p className="text-[9px] text-rose-500 font-black uppercase tracking-widest mt-1">
+                 <p className="text-[9px] text-rose-400 font-black uppercase tracking-widest mt-1">
                     Su acceso a comisiones reducidas y beneficios PRO vence en <span className="text-white underline">{daysUntilExpiration === 0 ? 'unas horas' : `${daysUntilExpiration} días`}</span>.
                  </p>
               </div>
            </div>
            <button
              onClick={() => setTab('tech', 'subscriptions')}
-             className="px-6 py-3 bg-rose-600 text-white rounded-xl text-[9px] font-black uppercase tracking-widest hover:brightness-110 transition-all shadow-lg"
+             className="px-6 py-3 bg-rose-600 text-white rounded-xl text-[9px] font-black uppercase tracking-widest hover:brightness-110 transition-all shadow-lg shrink-0"
            >
               Renovar Acceso ➔
            </button>
@@ -686,35 +745,177 @@ export default function TechDashboard() {
 
 
 
-      {techTab === 'bidding_market' && (
+      {techTab === 'bidding_market' && (() => {
+        const effectivePlan: 'basic' | 'pro' | 'enterprise' =
+          techProfile.plan || (subscription.planId === 'plan-enterprise' ? 'enterprise' : subscription.planId === 'plan-pro' ? 'pro' : 'basic');
+
+        const openJobs = requests.filter(r => r.status === 'open_bidding' || (r.isPublic && r.status === 'pending'));
+
+        return (
         <div className="space-y-8">
-           <header>
-              <h1 className="text-4xl font-black text-white uppercase tracking-tighter italic">{t('job_market_title', 'Bolsa de Trabajo').split(' ')[0]} <span className="text-[#52ffac]">{t('job_market_title', 'Bolsa de Trabajo').split(' ').slice(1).join(' ')}</span></h1>
-              <p className="text-[10px] font-black text-[#474556] uppercase tracking-[0.4em] mt-2">{t('job_market_subtitle', 'Oportunidades en Subasta Abierta')}</p>
+           <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+              <div>
+                <h1 className="text-4xl font-black text-white uppercase tracking-tighter italic">{t('job_market_title', 'Bolsa de Trabajo').split(' ')[0]} <span className="text-[#52ffac]">{t('job_market_title', 'Bolsa de Trabajo').split(' ').slice(1).join(' ')}</span></h1>
+                <p className="text-[10px] font-black text-[#474556] uppercase tracking-[0.4em] mt-2">{t('job_market_subtitle', 'Oportunidades en Subasta Abierta')}</p>
+              </div>
+              <div className={`px-4 py-2.5 rounded-2xl border text-[10px] font-black uppercase tracking-wider flex items-center gap-2 self-start ${
+                effectivePlan === 'enterprise'
+                  ? 'bg-[#52ffac]/10 border-[#52ffac]/30 text-[#52ffac]'
+                  : effectivePlan === 'pro'
+                    ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+                    : 'bg-white/5 border-white/10 text-[#c8c4d9]'
+              }`}>
+                <Building2 className="w-4 h-4 shrink-0" />
+                {effectivePlan === 'enterprise'
+                  ? 'Contratos PH: Acceso Full'
+                  : effectivePlan === 'pro'
+                    ? 'Contratos PH: Solo Lectura (Élite para postular)'
+                    : 'Contratos PH: Bloqueados (Mejora a Pro/Élite)'}
+              </div>
            </header>
 
-           <div className="py-16 sm:py-28 px-4 sm:px-8 bg-[#121317] border border-dashed border-[#52ffac]/15 rounded-3xl sm:rounded-[3rem] text-center space-y-6 sm:space-y-8 relative overflow-hidden">
-              <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[350px] sm:w-[500px] h-[350px] sm:h-[500px] bg-[#52ffac]/5 rounded-full blur-[100px] pointer-events-none"></div>
-              <div className="relative z-10 space-y-5 sm:space-y-6">
-                 <div className="w-20 h-20 sm:w-24 sm:h-24 bg-[#52ffac]/10 rounded-2xl sm:rounded-[2.5rem] flex items-center justify-center mx-auto text-[#52ffac] shadow-[0_0_40px_rgba(82,255,172,0.15)] border border-[#52ffac]/20">
-                    <Layers className="w-8 h-8 sm:w-10 sm:h-10" />
-                 </div>
-                 <div className="space-y-2 sm:space-y-3">
-                    <h3 className="text-lg sm:text-2xl font-black text-white uppercase tracking-wider italic">{t('market_calm_title', 'Mercado en Calma')}</h3>
-                    <p className="text-xs sm:text-sm text-[#c8c4d9] font-normal normal-case sm:uppercase tracking-normal sm:tracking-wider max-w-md mx-auto leading-relaxed px-2">
-                       {t('market_calm_desc', 'Actualmente no hay subastas activas en tu zona. MantechPro te notificará cuando una nueva solicitud esté disponible.')}
-                    </p>
-                 </div>
-                 <div className="flex justify-center gap-4 pt-2">
-                    <div className="px-5 py-2.5 bg-black/60 border border-[#52ffac]/20 rounded-full flex items-center gap-2.5 shadow-lg">
-                       <span className="w-2 h-2 rounded-full bg-[#52ffac] animate-pulse"></span>
-                       <span className="text-[10px] sm:text-xs font-bold text-[#52ffac] uppercase tracking-wider">{t('scanning_network', 'Escaneando Red...')}</span>
-                    </div>
-                 </div>
-              </div>
-           </div>
+           {openJobs.length === 0 ? (
+             <div className="py-16 sm:py-28 px-4 sm:px-8 bg-[#121317] border border-dashed border-[#52ffac]/15 rounded-3xl sm:rounded-[3rem] text-center space-y-6 sm:space-y-8 relative overflow-hidden">
+                <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[350px] sm:w-[500px] h-[350px] sm:h-[500px] bg-[#52ffac]/5 rounded-full blur-[100px] pointer-events-none"></div>
+                <div className="relative z-10 space-y-5 sm:space-y-6">
+                   <div className="w-20 h-20 sm:w-24 sm:h-24 bg-[#52ffac]/10 rounded-2xl sm:rounded-[2.5rem] flex items-center justify-center mx-auto text-[#52ffac] shadow-[0_0_40px_rgba(82,255,172,0.15)] border border-[#52ffac]/20">
+                      <Layers className="w-8 h-8 sm:w-10 sm:h-10" />
+                   </div>
+                   <div className="space-y-2 sm:space-y-3">
+                      <h3 className="text-lg sm:text-2xl font-black text-white uppercase tracking-wider italic">{t('market_calm_title', 'Mercado en Calma')}</h3>
+                      <p className="text-xs sm:text-sm text-[#c8c4d9] font-normal normal-case sm:uppercase tracking-normal sm:tracking-wider max-w-md mx-auto leading-relaxed px-2">
+                         {t('market_calm_desc', 'Actualmente no hay subastas activas en tu zona. MantechPro te notificará cuando una nueva solicitud esté disponible.')}
+                      </p>
+                   </div>
+                   <div className="flex justify-center gap-4 pt-2">
+                      <div className="px-5 py-2.5 bg-black/60 border border-[#52ffac]/20 rounded-full flex items-center gap-2.5 shadow-lg">
+                         <span className="w-2 h-2 rounded-full bg-[#52ffac] animate-pulse"></span>
+                         <span className="text-[10px] sm:text-xs font-bold text-[#52ffac] uppercase tracking-wider">{t('scanning_network', 'Escaneando Red...')}</span>
+                      </div>
+                   </div>
+                </div>
+             </div>
+           ) : (
+             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+               {openJobs.map(req => {
+                 const matchedAsset = assets.find(a => a.id === req.assetId);
+                 const isPHContract =
+                   (req as any).assetCategory === 'PH' ||
+                   matchedAsset?.category === 'PH' ||
+                   /\bph\b|propiedad horizontal|edificio|torre/i.test(`${req.assetName || ''} ${req.description || ''}`);
+
+                 const alreadyBid = Array.isArray(req.bids) && req.bids.some((b: any) => b.techId === techProfile.id || b.techUserId === user?.uid);
+                 const draft = bidDrafts[req.id] || { price: '', notes: '' };
+
+                 // Nivel 1: Standard intentando ver Contrato PH -> Bloqueado
+                 if (isPHContract && effectivePlan === 'basic') {
+                   return (
+                     <div key={req.id} className="bg-[#121317] border border-amber-500/30 rounded-[2rem] p-6 space-y-4 relative overflow-hidden shadow-xl">
+                       <div className="flex items-center justify-between gap-2">
+                         <span className="px-3 py-1 bg-amber-500/15 border border-amber-500/30 text-amber-400 rounded-full text-[9px] font-black uppercase tracking-widest flex items-center gap-1.5">
+                           <Building2 className="w-3 h-3" /> Contrato PH Corporativo
+                         </span>
+                         <Lock className="w-4 h-4 text-amber-400" />
+                       </div>
+                       <h4 className="text-base font-black text-white uppercase tracking-tight">Licitación PH Reservada</h4>
+                       <p className="text-xs text-[#c8c4d9]/70 leading-relaxed">
+                         Los contratos de Propiedad Horizontal (edificios, torres y plantas) están disponibles en modo lectura para <b>Técnico Pro</b> y con postulación completa para <b>Partner Élite</b>.
+                       </p>
+                       <button
+                         onClick={() => setTab('tech', 'subscriptions')}
+                         className="w-full py-3 bg-amber-500 hover:bg-amber-400 text-black rounded-xl text-[10px] font-black uppercase tracking-widest transition-all"
+                       >
+                         Desbloquear Contratos PH ➔
+                       </button>
+                     </div>
+                   );
+                 }
+
+                 const isReadOnlyPH = isPHContract && effectivePlan === 'pro';
+
+                 return (
+                   <div key={req.id} className={`bg-[#121317] border rounded-[2rem] p-6 space-y-5 shadow-xl flex flex-col justify-between ${isPHContract ? 'border-amber-500/40' : 'border-white/10'}`}>
+                     <div className="space-y-3">
+                       <div className="flex items-center justify-between gap-2 flex-wrap">
+                         <span className={`px-3 py-1 rounded-full text-[9px] font-black uppercase tracking-widest flex items-center gap-1.5 border ${
+                           isPHContract
+                             ? 'bg-amber-500/15 border-amber-500/30 text-amber-400'
+                             : 'bg-[#52ffac]/10 border-[#52ffac]/30 text-[#52ffac]'
+                         }`}>
+                           {isPHContract ? <><Building2 className="w-3 h-3" /> Contrato PH</> : 'Subasta Abierta'}
+                         </span>
+                         <span className="text-[10px] font-bold text-[#8a879d] uppercase">
+                           {Array.isArray(req.bids) ? req.bids.length : 0} oferta(s)
+                         </span>
+                       </div>
+
+                       <div>
+                         <h4 className="text-lg font-black text-white uppercase tracking-tight">{req.assetName}</h4>
+                         <p className="text-[10px] font-bold text-[#c7bfff] uppercase mt-0.5">Cliente: {req.clientName}</p>
+                       </div>
+
+                       <p className="text-xs text-[#c8c4d9] leading-relaxed bg-black/40 p-4 rounded-2xl border border-white/5">
+                         {req.description}
+                       </p>
+                     </div>
+
+                     {isReadOnlyPH ? (
+                       <div className="space-y-3 pt-2 border-t border-white/5">
+                         <div className="flex items-center gap-2 text-[10px] font-black uppercase text-amber-400">
+                           <Eye className="w-4 h-4 shrink-0" /> Modo Lectura (Plan Técnico Pro)
+                         </div>
+                         <button
+                           onClick={() => setTab('tech', 'subscriptions')}
+                           className="w-full py-3 bg-[#5d3cfe] hover:brightness-110 text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-all"
+                         >
+                           Mejora a Partner Élite para Postular ➔
+                         </button>
+                       </div>
+                     ) : alreadyBid ? (
+                       <div className="p-3.5 rounded-xl bg-[#52ffac]/10 border border-[#52ffac]/30 text-[#52ffac] text-[10px] font-black uppercase text-center">
+                         ✓ Ya enviaste una oferta para esta solicitud
+                       </div>
+                     ) : (
+                       <div className="space-y-2.5 pt-2 border-t border-white/5">
+                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                           <input
+                             type="number"
+                             min="1"
+                             placeholder="Monto B/."
+                             value={draft.price}
+                             onChange={(e) => setBidDrafts(prev => ({ ...prev, [req.id]: { ...draft, price: e.target.value } }))}
+                             className="bg-black border border-white/10 rounded-xl px-3.5 py-2.5 text-xs font-black text-white outline-none focus:border-[#52ffac]"
+                           />
+                           <input
+                             type="text"
+                             placeholder="Detalle breve de tu propuesta..."
+                             value={draft.notes}
+                             onChange={(e) => setBidDrafts(prev => ({ ...prev, [req.id]: { ...draft, notes: e.target.value } }))}
+                             className="sm:col-span-2 bg-black border border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none focus:border-[#52ffac]"
+                           />
+                         </div>
+                         <button
+                           onClick={async () => {
+                             const numPrice = Number(draft.price);
+                             await business.handleSubmitBid(req.id, numPrice, draft.notes);
+                             if (numPrice > 0) {
+                               setBidDrafts(prev => ({ ...prev, [req.id]: { price: '', notes: '' } }));
+                             }
+                           }}
+                           className="w-full py-3 bg-[#52ffac] hover:brightness-110 text-black rounded-xl text-[10px] font-black uppercase tracking-widest transition-all"
+                         >
+                           Enviar Oferta Ahora ➔
+                         </button>
+                       </div>
+                     )}
+                   </div>
+                 );
+               })}
+             </div>
+           )}
         </div>
-      )}
+        );
+      })()}
 
       {techTab === 'agenda' && (
         <div className="space-y-8">
@@ -773,6 +974,8 @@ export default function TechDashboard() {
       {techTab === 'subscriptions' && (
         <SubscriptionModule
           subscription={subscription}
+          daysUntilExpiration={daysUntilExpiration}
+          graceDaysRemaining={graceDaysRemaining}
           onUpgrade={(planId) => {
             if (planId === 'plan-basic') {
               business.handleApproveSubscription(user!.uid, planId);

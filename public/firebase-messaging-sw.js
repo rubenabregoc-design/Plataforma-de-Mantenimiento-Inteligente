@@ -28,3 +28,30 @@ messaging.onBackgroundMessage((payload) => {
     data: payload.data || {}
   });
 });
+
+// Abrir la app y dirigir al equipo correspondiente al hacer clic en la notificación web
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const data = event.notification?.data || {};
+  const params = new URLSearchParams();
+  if (data.assetId) params.set('assetId', data.assetId);
+  if (data.requestId) params.set('requestId', data.requestId);
+  if (data.agendaId) params.set('agendaId', data.agendaId);
+  if (data.type) params.set('notifType', data.type);
+
+  const targetUrl = params.toString() ? `/?${params.toString()}` : '/';
+
+  event.waitUntil(
+    clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
+      for (const client of windowClients) {
+        if ('focus' in client) {
+          client.navigate(targetUrl).catch(() => {});
+          return client.focus();
+        }
+      }
+      if (clients.openWindow) {
+        return clients.openWindow(targetUrl);
+      }
+    })
+  );
+});

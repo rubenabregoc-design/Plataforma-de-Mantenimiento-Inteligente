@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx';
 import { toast } from 'react-hot-toast';
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Asset, MaintenanceReminder } from '../types';
 import {
   LayoutGrid, List, MapPin, AlertCircle, CheckCircle2, TrendingUp, Search, Filter, Mic, Radio, Volume2,
@@ -28,9 +28,11 @@ interface FleetDashboardProps {
   onTogglePause?: () => void;
   onAddCheckpoint?: (asset: Asset) => void;
   onContactSupport?: () => void;
+  onOpenEmergencySOS?: () => void;
   trackingAssetId?: string | null;
   tripStatus?: 'idle' | 'active' | 'paused';
   mode?: 'lite' | 'full';
+  planId?: string;
 }
 
 const DEFAULT_MAPBOX_TOKEN = typeof atob === 'function' ? atob('cGsuZXlKMUlqb2ljbUZpY21WbmJ6STBJaXdpWVNJNkltTnRkbVEyYW5oaVp6Qmxlbk15ZUhFd05HUXllV2hqTVRnaWZRLmoxRXd1bFNhNHh6ampnZThGcDRyQmc=') : '';
@@ -39,11 +41,27 @@ const MAPBOX_STYLE_ID = import.meta.env.VITE_MAPBOX_STYLE_ID || 'mapbox/dark-v11
 const MAPBOX_DARK_URL = `https://api.mapbox.com/styles/v1/${MAPBOX_STYLE_ID}/tiles/512/{z}/{x}/{y}?access_token=${MAPBOX_TOKEN}`;
 const MAPBOX_ATTRIBUTION = '&copy; <a href="https://www.mapbox.com/">Mapbox</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
 
-export default function FleetDashboard({ assets, reminders, onManageAsset, onBulkUpdate, onBulkDelete, onBulkRegister, onStartGps, onTogglePause, onAddCheckpoint, onContactSupport, trackingAssetId, tripStatus = 'idle', mode = 'lite' }: FleetDashboardProps) {
+const getAssetRol = (asset: Asset) => {
+  const currentKm = asset.mileage || 0;
+  const lastServiceKm = currentKm - (currentKm % 5000);
+  const kmSinceService = currentKm - lastServiceKm;
+  const baseRol = Math.max(0, 100 - (kmSinceService / 5000) * 100);
+  return Math.max(0, Math.min(100, Math.round(baseRol)));
+};
+
+export default function FleetDashboard({ assets, reminders, onManageAsset, onBulkUpdate, onBulkDelete, onBulkRegister, onStartGps, onTogglePause, onAddCheckpoint, onContactSupport, onOpenEmergencySOS, trackingAssetId, tripStatus = 'idle', mode = 'lite', planId }: FleetDashboardProps) {
   const { openModal } = useUI();
-  const [viewMode, setViewMode] = useState<'grid' | 'table' | 'history' | 'map'>(mode === 'full' ? 'map' : 'grid');
+  const canUseFuelAudit = mode === 'full' || planId === 'plan-pro' || planId === 'plan-enterprise';
+  const canBulkUpload = mode === 'full' || planId === 'plan-pro' || planId === 'plan-enterprise';
+  // Iniciar en vista 'grid' aligera la carga inicial (evita montar Leaflet + Mapbox hasta que el usuario abre el Mapa)
+  const [viewMode, setViewMode] = useState<'grid' | 'table' | 'history' | 'map'>('grid');
   const [activeSubTab, setActiveSubTab] = useState<'fleet' | 'fuel' | 'api' | 'support' | 'radio'>('fleet');
   const [selectedPointIndex, setSelectedPointIndex] = useState<number | null>(null);
+  const [fitViewTrigger, setFitViewTrigger] = useState(0);
+  const [flyTrigger, setFlyTrigger] = useState(0);
+  const [userLocFlyTrigger, setUserLocFlyTrigger] = useState(0);
+  const [isLocatingUser, setIsLocatingUser] = useState(false);
+  const resultsSectionRef = useRef<HTMLDivElement>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [locationFilter, setLocationFilter] = useState('Todas');
   const [historyAssetId, setHistoryAssetId] = useState<string | null>(null);
@@ -55,6 +73,12 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
   const [isScannerActive, setIsScannerActive] = useState(false);
   const pttStream = useRef<MediaStream | null>(null);
   const [onlineStatus, setOnlineStatus] = useState(navigator.onLine);
+
+  const scrollToResults = useCallback(() => {
+    window.setTimeout(() => {
+      resultsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  }, []);
 
   // --- MONITOR DE SEÑAL REAL ---
   useEffect(() => {
@@ -68,18 +92,18 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
     };
   }, []);
 
-  // --- CONFIGURACIÓN LIVE PTT (MODO ESCÁNER BACKGROUND) ---
+  // Limpiar micrófono al desmontar (nunca se abre al cargar; solo bajo demanda al usar Walkie-Talkie)
   useEffect(() => {
-    const initLivePTT = async () => {
-      try {
-        pttStream.current = await navigator.mediaDevices.getUserMedia({ audio: true });
-      } catch (e) { console.warn("Micrófono no disponible"); }
+    return () => {
+      pttStream.current?.getTracks().forEach(t => t.stop());
+      pttStream.current = null;
     };
-    initLivePTT();
+  }, []);
 
+  // --- CONFIGURACIÓN LIVE PTT (SOLO CUANDO EL USUARIO ACTIVA EL ESCÁNER) ---
+  useEffect(() => {
     if (!isScannerActive) return;
 
-    // Listener de Señalización Firestore (Funciona en Background si la App no es matada por el OS)
     const qSignal = query(collection(db, "radio_signals"), orderBy("timestamp", "desc"), limit(1));
     const unsub = onSnapshot(
       qSignal,
@@ -98,7 +122,6 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
             setReceivingFrom(data.senderName);
           } else if (data.status === 'broadcast' && data.audioData) {
             setReceivingFrom(null);
-            // REPRODUCCIÓN DE STREAM VOLÁTIL DESDE MEMORIA
             const audio = new Audio(data.audioData);
             audio.volume = 1.0;
             audio.onended = async () => {
@@ -118,7 +141,6 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
 
     return () => {
       unsub();
-      pttStream.current?.getTracks().forEach(t => t.stop());
     };
   }, [isScannerActive]);
 
@@ -261,86 +283,136 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
 
   const isNight = new Date().getHours() >= 18 || new Date().getHours() < 6;
 
-  // Sensor Virtual MDM-V4: ROL (Remaining Operating Life) calculation
-  const getAssetRol = (asset: Asset) => {
-    const currentKm = asset.mileage || 0;
-    const lastServiceKm = currentKm - (currentKm % 5000);
-    const kmSinceService = currentKm - lastServiceKm;
-    const baseRol = Math.max(0, 100 - (kmSinceService / 5000) * 100);
-    return Math.max(0, Math.min(100, Math.round(baseRol)));
-  };
-
-  // Live filtered assets with multi-field search and sorting
-  const filteredAssets = assets
-    .filter(a => {
-      // Sede filter
-      if (locationFilter !== 'Todas') {
-        const matchesLocation = a.location === locationFilter || (!a.location && locationFilter === 'Sede Principal');
-        if (!matchesLocation) return false;
+  // Índice O(1) de activos con recordatorio urgente o mantenimiento vencido/próximo (<= 7 días)
+  const urgentAssetIds = useMemo(() => {
+    const set = new Set<string>();
+    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    for (const r of reminders) {
+      if (r.status === 'urgent' && r.assetId) set.add(r.assetId);
+    }
+    for (const a of assets) {
+      if (a.nextMaintenanceDate) {
+        const dueMs = new Date(`${String(a.nextMaintenanceDate).slice(0, 10)}T23:59:59`).getTime();
+        if (!Number.isNaN(dueMs) && (dueMs - now) <= sevenDaysMs) {
+          set.add(a.id);
+        }
       }
+    }
+    return set;
+  }, [assets, reminders]);
 
-      // Search keyword filter
-      if (searchTerm.trim()) {
-        const q = searchTerm.toLowerCase();
-        const matchesSearch =
-          (a.name || '').toLowerCase().includes(q) ||
-          (a.licensePlate || '').toLowerCase().includes(q) ||
-          (a.driverName || '').toLowerCase().includes(q) ||
-          (a.details || '').toLowerCase().includes(q) ||
-          (a.location || '').toLowerCase().includes(q);
-        if (!matchesSearch) return false;
-      }
+  // Live filtered assets with multi-field search and sorting (memoized para evitar recálculos en cada click)
+  const filteredAssets = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return assets
+      .filter(a => {
+        if (locationFilter !== 'Todas') {
+          const matchesLocation = a.location === locationFilter || (!a.location && locationFilter === 'Sede Principal');
+          if (!matchesLocation) return false;
+        }
 
-      // Operational status filter
-      if (statusFilter !== 'all') {
-        const isUrgent = reminders.some(r => r.assetId === a.id && r.status === 'urgent');
-        const rol = getAssetRol(a);
-        const isActive = trackingAssetId === a.id || Boolean(a.currentRoute);
+        if (q) {
+          const matchesSearch =
+            (a.name || '').toLowerCase().includes(q) ||
+            (a.licensePlate || '').toLowerCase().includes(q) ||
+            (a.driverName || '').toLowerCase().includes(q) ||
+            (a.details || '').toLowerCase().includes(q) ||
+            (a.location || '').toLowerCase().includes(q);
+          if (!matchesSearch) return false;
+        }
 
-        if (statusFilter === 'active' && !isActive) return false;
-        if (statusFilter === 'critical' && !(rol < 30 || isUrgent)) return false;
-        if (statusFilter === 'optimal' && (rol < 30 || isUrgent)) return false;
-      }
+        if (statusFilter !== 'all') {
+          const isUrgent = urgentAssetIds.has(a.id);
+          const rol = getAssetRol(a);
+          const isActive = trackingAssetId === a.id || Boolean(a.currentRoute);
 
-      return true;
-    })
-    .sort((a, b) => {
-      let comp = 0;
-      if (sortBy === 'name') comp = (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' });
-      else if (sortBy === 'mileage') comp = (a.mileage || 0) - (b.mileage || 0);
-      else if (sortBy === 'rol') comp = getAssetRol(a) - getAssetRol(b);
-      else if (sortBy === 'plate') {
-        const plateA = (a.licensePlate || a.serialNumber || 'ZZZ').trim();
-        const plateB = (b.licensePlate || b.serialNumber || 'ZZZ').trim();
-        comp = plateA.localeCompare(plateB, undefined, { numeric: true, sensitivity: 'base' });
-      }
-      return sortDir === 'asc' ? comp : -comp;
-    });
+          if (statusFilter === 'active' && !isActive) return false;
+          if (statusFilter === 'critical' && !(rol < 30 || isUrgent)) return false;
+          if (statusFilter === 'optimal' && (rol < 30 || isUrgent)) return false;
+        }
+
+        return true;
+      })
+      .sort((a, b) => {
+        let comp = 0;
+        if (sortBy === 'name') comp = (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' });
+        else if (sortBy === 'mileage') comp = (a.mileage || 0) - (b.mileage || 0);
+        else if (sortBy === 'rol') comp = getAssetRol(a) - getAssetRol(b);
+        else if (sortBy === 'plate') {
+          const plateA = (a.licensePlate || a.serialNumber || 'ZZZ').trim();
+          const plateB = (b.licensePlate || b.serialNumber || 'ZZZ').trim();
+          comp = plateA.localeCompare(plateB, undefined, { numeric: true, sensitivity: 'base' });
+        }
+        return sortDir === 'asc' ? comp : -comp;
+      });
+  }, [assets, locationFilter, searchTerm, statusFilter, urgentAssetIds, trackingAssetId, sortBy, sortDir]);
 
   const totalPages = Math.max(1, Math.ceil(filteredAssets.length / pageSize));
-  const paginatedAssets = filteredAssets.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  const paginatedAssets = useMemo(
+    () => filteredAssets.slice((currentPage - 1) * pageSize, currentPage * pageSize),
+    [filteredAssets, currentPage, pageSize]
+  );
 
-  const totalAssets = assets.length;
-  const urgentCount = reminders.filter(r => r.status === 'urgent').length;
-  const criticalUnitsCount = assets.filter(a => getAssetRol(a) < 30 || reminders.some(r => r.assetId === a.id && r.status === 'urgent')).length;
-  const activeGpsCount = assets.filter(a => trackingAssetId === a.id || Boolean(a.currentRoute)).length;
-  const optimalUnitsCount = Math.max(0, totalAssets - criticalUnitsCount);
-  const healthScore = totalAssets > 0 ? Math.round(((totalAssets - urgentCount) / totalAssets) * 100) : 100;
-  const avgFleetRol = totalAssets > 0
-    ? Math.round(assets.reduce((sum, a) => sum + getAssetRol(a), 0) / totalAssets)
-    : 100;
+  const {
+    totalAssets,
+    urgentCount,
+    criticalUnitsCount,
+    upcomingServicesCount,
+    activeGpsCount,
+    optimalUnitsCount,
+    healthScore,
+    avgFleetRol,
+    totalGallonsReal,
+    totalInvestmentReal
+  } = useMemo(() => {
+    const total = assets.length;
+    const urgent = reminders.filter(r => r.status === 'urgent').length;
+    const fourteenDaysMs = 14 * 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    let critical = 0;
+    let upcoming = 0;
+    let activeGps = 0;
+    let rolSum = 0;
+    let gallons = 0;
+    let investment = 0;
 
-  // --- MOTOR DE CÁLCULO REAL (Consumo & Inversión) ---
-  const totalGallonsReal = assets.reduce((sum, a) => {
-    const assetGallons = (a.fuelLogs || []).reduce((s, log) => sum + (log.gallons || 0), 0);
-    return sum + (assetGallons > 0 ? assetGallons : ((a.mileage || 0) / 12));
-  }, 0);
+    for (const a of assets) {
+      const rol = getAssetRol(a);
+      rolSum += rol;
+      const isUrgent = urgentAssetIds.has(a.id);
+      if (rol < 30 || isUrgent) critical++;
 
-  const totalInvestmentReal = assets.reduce((sum, a) => {
-    const assetPrice = (a.fuelLogs || []).reduce((s, log) => sum + (log.price || 0), 0);
-    const price = a.fuelType === 'gas91' ? fuelPrices.gas91 : a.fuelType === 'gas95' ? fuelPrices.gas95 : fuelPrices.diesel;
-    return sum + (assetPrice > 0 ? assetPrice : (((a.mileage || 0) / 12) * price));
-  }, 0);
+      let isUpcoming = isUrgent || rol < 40;
+      if (!isUpcoming && a.nextMaintenanceDate) {
+        const dueMs = new Date(`${String(a.nextMaintenanceDate).slice(0, 10)}T23:59:59`).getTime();
+        if (!Number.isNaN(dueMs) && (dueMs - now) <= fourteenDaysMs) isUpcoming = true;
+      }
+      if (isUpcoming) upcoming++;
+
+      if (trackingAssetId === a.id || Boolean(a.currentRoute)) activeGps++;
+
+      const assetGallons = (a.fuelLogs || []).reduce((s, log) => s + (log.gallons || 0), 0);
+      gallons += assetGallons > 0 ? assetGallons : ((a.mileage || 0) / 12);
+
+      const assetPrice = (a.fuelLogs || []).reduce((s, log) => s + (log.price || 0), 0);
+      const price = a.fuelType === 'gas91' ? fuelPrices.gas91 : a.fuelType === 'gas95' ? fuelPrices.gas95 : fuelPrices.diesel;
+      investment += assetPrice > 0 ? assetPrice : (((a.mileage || 0) / 12) * price);
+    }
+
+    return {
+      totalAssets: total,
+      urgentCount: urgent,
+      criticalUnitsCount: critical,
+      upcomingServicesCount: upcoming,
+      activeGpsCount: activeGps,
+      optimalUnitsCount: Math.max(0, total - critical),
+      healthScore: total > 0 ? Math.round(((total - urgent) / total) * 100) : 100,
+      avgFleetRol: total > 0 ? Math.round(rolSum / total) : 100,
+      totalGallonsReal: gallons,
+      totalInvestmentReal: investment
+    };
+  }, [assets, reminders, urgentAssetIds, trackingAssetId, fuelPrices]);
 
   const fleetEfficiency = healthScore;
 
@@ -426,18 +498,61 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
   const [manualStopData, setManualStopData] = useState<{lat: number, lng: number} | null>(null);
   const [panicAsset, setPanicAsset] = useState<Asset | null>(null);
 
-  // Sincronización Automática cada 60 segundos
-  useEffect(() => {
-    const interval = setInterval(() => {
-      onStartGps?.('all');
-      console.log("🛰️ Mantech Sat-Link: Sincronización automática de flota completada.");
-    }, 60000);
-    return () => clearInterval(interval);
-  }, []);
+  const handleLocateMeOnMap = async () => {
+    if (isLocatingUser) return;
+    setIsLocatingUser(true);
+    toast.loading("Obteniendo tu ubicación GPS...", { id: 'fleet-my-loc' });
+    try {
+      let lat: number | null = null;
+      let lng: number | null = null;
 
-  const handleGpsSync = async () => {
-    onStartGps?.('all');
-    toast.success("🛰️ Enlace Satelital Re-establecido: Sincronización completada.");
+      try {
+        const pos = await Geolocation.getCurrentPosition({
+          enableHighAccuracy: true,
+          timeout: 10000,
+          maximumAge: 10000
+        });
+        lat = pos.coords.latitude;
+        lng = pos.coords.longitude;
+      } catch {
+        if (typeof navigator !== 'undefined' && navigator.geolocation) {
+          const browserPos = await new Promise<GeolocationPosition>((resolve, reject) => {
+            navigator.geolocation.getCurrentPosition(resolve, reject, {
+              enableHighAccuracy: true,
+              timeout: 10000,
+              maximumAge: 10000
+            });
+          });
+          lat = browserPos.coords.latitude;
+          lng = browserPos.coords.longitude;
+        }
+      }
+
+      if (lat !== null && lng !== null) {
+        setUserCoords([lat, lng]);
+        setMapSelectedAssetId(null);
+        setUserLocFlyTrigger(t => t + 1);
+        toast.success(`📍 Mi Ubicación activa (${lat.toFixed(4)}, ${lng.toFixed(4)})`, { id: 'fleet-my-loc', duration: 3000 });
+      } else {
+        toast.error("No se pudo obtener tu GPS. Verifica los permisos del navegador.", { id: 'fleet-my-loc' });
+      }
+    } catch {
+      toast.error("Permiso de ubicación denegado o GPS desactivado.", { id: 'fleet-my-loc' });
+    } finally {
+      setIsLocatingUser(false);
+    }
+  };
+
+  const handleGpsSync = () => {
+    const gpsCount = assets.filter(a => a.latitude && a.longitude).length;
+    setViewMode('map');
+    setFitViewTrigger(t => t + 1);
+    toast.success(
+      gpsCount > 0
+        ? `🛰️ Radar actualizado: ${gpsCount} unidad(es) con GPS activo.`
+        : "🛰️ Enlace GPS listo. Registra coordenadas en tus unidades para verlas en el mapa.",
+      { id: 'gps-sync-toast', duration: 3000 }
+    );
   };
 
   const handleManualKmSave = (id: string) => {
@@ -649,6 +764,7 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
 
         toast.success(`Guía Mantech activada: ${km} km`, { id: loadingToast });
         setSelectedPointIndex(-2);
+        setFitViewTrigger(t => t + 1);
       }
     } catch (e: any) {
       console.error("Mantech Route Error:", e);
@@ -659,6 +775,7 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
       if (asset?.latitude && point.lat !== 0) {
         setPlannedRoute([[asset.latitude, asset.longitude || 0], [point.lat, point.lng]]);
         setSelectedPointIndex(-2);
+        setFitViewTrigger(t => t + 1);
         const distM = L.latLng(asset.latitude, asset.longitude || 0).distanceTo(L.latLng(point.lat, point.lng));
         const kmVal = (distM / 1000).toFixed(1);
         setEtaInfo({ duration: "Conexión Directa", distance: `${kmVal} km`, fuelCost: ((parseFloat(kmVal) / 12) * 3.85).toFixed(2) });
@@ -678,10 +795,10 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
             Monitor de Flota
           </button>
           <button
-            onClick={() => setActiveSubTab('fuel')}
+            onClick={() => canUseFuelAudit ? setActiveSubTab('fuel') : toast.error("⚠️ Plan Profesional o Enterprise requerido para Auditoría de Combustible IA.")}
             className={`shrink-0 whitespace-nowrap px-3.5 sm:px-6 py-2 rounded-xl text-[9px] sm:text-[10px] font-black uppercase tracking-wider transition-all flex items-center gap-2 ${activeSubTab === 'fuel' ? 'bg-[#5d3cfe] text-white shadow-sm' : 'text-[#c8c4d9] hover:text-white'}`}
           >
-            Control Combustible
+            Control Combustible {!canUseFuelAudit && <Zap className="w-3 h-3 fill-amber-500 text-amber-500" />}
           </button>
           <button
             onClick={() => setActiveSubTab('radio')}
@@ -719,9 +836,9 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* Card 1: Total Fleet */}
             <div className="bg-gradient-to-br from-[#1c1d24] to-[#121317] rounded-[1.5rem] p-5 text-white border border-white/10 shadow-xl relative overflow-hidden group">
-              <div className="flex justify-between items-start">
-                <span className="text-[10px] font-black uppercase tracking-widest text-[#c8c4d9]/70">Flota Registrada</span>
-                <div className="p-2 bg-[#5d3cfe]/20 text-[#5d3cfe] rounded-xl border border-[#5d3cfe]/30">
+              <div className="flex justify-between items-start gap-2">
+                <span className="text-[10px] font-black uppercase tracking-widest text-[#c8c4d9]/70 leading-snug min-w-0">Flota Registrada</span>
+                <div className="p-2 bg-[#5d3cfe]/20 text-[#5d3cfe] rounded-xl border border-[#5d3cfe]/30 shrink-0">
                   <Truck className="w-4 h-4" />
                 </div>
               </div>
@@ -737,33 +854,41 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
 
             {/* Card 2: Critical Maintenance */}
             <div
-              onClick={() => { setStatusFilter(statusFilter === 'critical' ? 'all' : 'critical'); setCurrentPage(1); }}
+              onClick={() => {
+                const nextFilter = statusFilter === 'critical' ? 'all' : 'critical';
+                setStatusFilter(nextFilter);
+                setCurrentPage(1);
+                if (nextFilter === 'critical') {
+                  if (viewMode === 'map' || viewMode === 'history') setViewMode('grid');
+                  scrollToResults();
+                }
+              }}
               className={`cursor-pointer rounded-[1.5rem] p-5 border shadow-xl transition-all relative overflow-hidden group ${
                 statusFilter === 'critical'
                   ? 'bg-rose-500/15 border-rose-500 ring-2 ring-rose-500/30'
                   : 'bg-gradient-to-br from-[#1c1d24] to-[#121317] border-white/10 hover:border-rose-500/40'
               }`}
             >
-              <div className="flex justify-between items-start">
-                <span className="text-[10px] font-black uppercase tracking-widest text-rose-400">Atención Crítica</span>
-                <div className="p-2 bg-rose-500/20 text-rose-500 rounded-xl border border-rose-500/30">
-                  <AlertCircle className="w-4 h-4 animate-pulse" />
+              <div className="flex justify-between items-start gap-2">
+                <span className="text-[10px] font-black uppercase tracking-widest text-rose-400 leading-snug min-w-0">Atención Crítica</span>
+                <div className="p-2 bg-rose-500/20 text-rose-500 rounded-xl border border-rose-500/30 shrink-0">
+                  <AlertCircle className="w-4 h-4" />
                 </div>
               </div>
               <p className="text-3xl sm:text-4xl font-black tracking-tight text-rose-500 mt-2">{criticalUnitsCount}</p>
-              <div className="mt-3 flex items-center justify-between text-[10px] font-bold border-t border-white/5 pt-3">
-                <span className="text-rose-400/80">ROL &lt; 30% o mtto pendiente</span>
-                <span className="text-[9px] uppercase px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 font-black">
-                  {statusFilter === 'critical' ? 'Filtrando' : 'Ver'}
+              <div className="mt-3 flex items-center justify-between gap-2 text-[10px] font-bold border-t border-white/5 pt-3">
+                <span className="text-rose-400/80 leading-snug">ROL &lt; 30% o mtto pendiente</span>
+                <span className="text-[9px] uppercase px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 font-black shrink-0">
+                  {statusFilter === 'critical' ? 'Filtrando ✕' : 'Ver'}
                 </span>
               </div>
             </div>
 
             {/* Card 3: ROL Health Score */}
             <div className="bg-gradient-to-br from-[#1c1d24] to-[#121317] rounded-[1.5rem] p-5 text-white border border-white/10 shadow-xl relative overflow-hidden">
-              <div className="flex justify-between items-start">
-                <span className="text-[10px] font-black uppercase tracking-widest text-[#c8c4d9]/70">Salud de Flota (ROL)</span>
-                <div className={`p-2 rounded-xl border ${avgFleetRol >= 80 ? 'bg-[#52ffac]/20 text-[#52ffac] border-[#52ffac]/30' : avgFleetRol >= 50 ? 'bg-amber-500/20 text-amber-500 border-amber-500/30' : 'bg-rose-500/20 text-rose-500 border-rose-500/30'}`}>
+              <div className="flex justify-between items-start gap-2">
+                <span className="text-[10px] font-black uppercase tracking-widest text-[#c8c4d9]/70 leading-snug min-w-0">Salud de Flota (ROL)</span>
+                <div className={`p-2 rounded-xl border shrink-0 ${avgFleetRol >= 80 ? 'bg-[#52ffac]/20 text-[#52ffac] border-[#52ffac]/30' : avgFleetRol >= 50 ? 'bg-amber-500/20 text-amber-500 border-amber-500/30' : 'bg-rose-500/20 text-rose-500 border-rose-500/30'}`}>
                   <Activity className="w-4 h-4" />
                 </div>
               </div>
@@ -790,17 +915,14 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
             {/* Card 4: Projected Services & Audit Export */}
             <div className="bg-gradient-to-br from-[#1c1d24] to-[#121317] rounded-[1.5rem] p-5 text-white border border-white/10 shadow-xl relative overflow-hidden flex flex-col justify-between">
               <div>
-                <div className="flex justify-between items-start">
-                  <span className="text-[10px] font-black uppercase tracking-widest text-[#c7bfff]">Auditoría Logística</span>
-                  <div className="p-2 bg-[#5d3cfe]/20 text-[#5d3cfe] rounded-xl border border-[#5d3cfe]/30">
+                <div className="flex justify-between items-start gap-2">
+                  <span className="text-[10px] font-black uppercase tracking-widest text-[#c7bfff] leading-snug min-w-0">Auditoría Logística</span>
+                  <div className="p-2 bg-[#5d3cfe]/20 text-[#5d3cfe] rounded-xl border border-[#5d3cfe]/30 shrink-0">
                     <Download className="w-4 h-4" />
                   </div>
                 </div>
                 <p className="text-3xl sm:text-4xl font-black tracking-tight text-[#c7bfff] mt-2">
-                  {assets.filter(a => {
-                    const nextKm = (a.mileage || 0) + 5000;
-                    return (a.mileage || 0) >= nextKm - 500;
-                  }).length}
+                  {upcomingServicesCount}
                 </p>
                 <p className="text-[10px] font-bold text-white/50 uppercase mt-0.5">Servicios próximos a vencer</p>
               </div>
@@ -851,7 +973,7 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
               </div>
 
               {/* Status Filter Chips */}
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1">
+              <div className="flex flex-wrap items-center gap-1.5 py-0.5">
                 <button
                   onClick={() => { setStatusFilter('all'); setCurrentPage(1); }}
                   className={`px-3 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-wider transition-all shrink-0 border ${
@@ -870,7 +992,7 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                       : 'bg-[#121317] text-[#c8c4d9] border-[#474556]/40 hover:border-[#52ffac]/40'
                   }`}
                 >
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#52ffac] animate-pulse" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#52ffac]" />
                   En Ruta ({activeGpsCount})
                 </button>
                 <button
@@ -884,7 +1006,11 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                   Óptimos ({optimalUnitsCount})
                 </button>
                 <button
-                  onClick={() => { setStatusFilter('critical'); setCurrentPage(1); }}
+                  onClick={() => {
+                    setStatusFilter('critical');
+                    setCurrentPage(1);
+                    if (viewMode === 'map' || viewMode === 'history') setViewMode('grid');
+                  }}
                   className={`px-3 py-1.5 rounded-xl text-[9px] font-black uppercase tracking-wider transition-all shrink-0 border ${
                     statusFilter === 'critical'
                       ? 'bg-rose-500 text-white border-rose-500 shadow-md shadow-rose-500/20'
@@ -933,27 +1059,30 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                 </div>
 
                 {/* View Mode Toggle */}
-                <div className="bg-[#121317] p-1 rounded-xl flex border border-[#474556]/40">
-                  <button
-                    onClick={() => setViewMode('map')}
-                    className={`p-2 rounded-lg transition-all ${viewMode === 'map' ? 'bg-[#5d3cfe] text-white shadow' : 'text-[#c8c4d9] hover:text-white'}`}
-                    title="Mapa en Vivo"
-                  >
-                    <Globe className="w-4 h-4" />
-                  </button>
+                <div className="bg-[#121317] p-1 rounded-xl flex border border-[#474556]/40 gap-0.5">
                   <button
                     onClick={() => setViewMode('grid')}
-                    className={`p-2 rounded-lg transition-all ${viewMode === 'grid' ? 'bg-[#5d3cfe] text-white shadow' : 'text-[#c8c4d9] hover:text-white'}`}
+                    className={`px-2.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 text-[9px] font-black uppercase ${viewMode === 'grid' ? 'bg-[#5d3cfe] text-white shadow' : 'text-[#c8c4d9] hover:text-white'}`}
                     title="Vista Cuadrícula"
                   >
-                    <LayoutGrid className="w-4 h-4" />
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Tarjetas</span>
                   </button>
                   <button
                     onClick={() => setViewMode('table')}
-                    className={`p-2 rounded-lg transition-all ${viewMode === 'table' ? 'bg-[#5d3cfe] text-white shadow' : 'text-[#c8c4d9] hover:text-white'}`}
+                    className={`px-2.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 text-[9px] font-black uppercase ${viewMode === 'table' ? 'bg-[#5d3cfe] text-white shadow' : 'text-[#c8c4d9] hover:text-white'}`}
                     title="Vista Lista Tabla"
                   >
-                    <List className="w-4 h-4" />
+                    <List className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Lista</span>
+                  </button>
+                  <button
+                    onClick={() => { setViewMode('map'); setFitViewTrigger(t => t + 1); }}
+                    className={`px-2.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 text-[9px] font-black uppercase ${viewMode === 'map' ? 'bg-[#5d3cfe] text-white shadow' : 'text-[#c8c4d9] hover:text-white'}`}
+                    title="Mapa en Vivo"
+                  >
+                    <Globe className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Mapa</span>
                   </button>
                 </div>
               </div>
@@ -1039,7 +1168,7 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                   ))}
                 </div>
 
-                {mode === 'full' && (
+                {canBulkUpload && (
                   <div className="flex items-center gap-1.5 border-l border-[#474556]/30 pl-2">
                     <button
                       onClick={() => {
@@ -1110,9 +1239,53 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
             </div>
           </div>
 
+          {/* Active Filter Feedback Strip + Scroll Target */}
+          <div ref={resultsSectionRef} className="scroll-mt-6 space-y-4">
+          {(statusFilter !== 'all' || searchTerm.trim() !== '' || locationFilter !== 'Todas') && (
+            <div className={`px-4 py-3 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${
+              statusFilter === 'critical'
+                ? 'bg-rose-500/10 border-rose-500/40 text-rose-200'
+                : 'bg-[#5d3cfe]/10 border-[#5d3cfe]/30 text-[#c7bfff]'
+            }`}>
+              <div className="flex items-center gap-2.5 text-xs font-bold">
+                <Filter className="w-4 h-4 shrink-0" />
+                <span>
+                  {statusFilter === 'critical'
+                    ? `Atención Crítica: mostrando ${filteredAssets.length} ${filteredAssets.length === 1 ? 'unidad' : 'unidades'} (ROL < 30% o mantenimiento pendiente)`
+                    : statusFilter === 'active'
+                      ? `En Ruta: mostrando ${filteredAssets.length} ${filteredAssets.length === 1 ? 'unidad' : 'unidades'}`
+                      : statusFilter === 'optimal'
+                        ? `Estado Óptimo: mostrando ${filteredAssets.length} ${filteredAssets.length === 1 ? 'unidad' : 'unidades'}`
+                        : `Filtro activo: mostrando ${filteredAssets.length} de ${totalAssets} unidades`}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {viewMode === 'map' && (
+                  <button
+                    onClick={() => setViewMode('grid')}
+                    className="px-3 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-[9px] font-black uppercase tracking-wider transition-all"
+                  >
+                    Ver Tarjetas
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    setStatusFilter('all');
+                    setSearchTerm('');
+                    setLocationFilter('Todas');
+                    setCurrentPage(1);
+                  }}
+                  className="px-3 py-1.5 bg-white text-black hover:bg-white/90 rounded-xl text-[9px] font-black uppercase tracking-wider transition-all flex items-center gap-1"
+                >
+                  <X className="w-3 h-3" /> Quitar filtro
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* View Mode Logic: Enterprise Telematics Live Map */}
           {viewMode === 'map' && (
-            <div className="bg-[#1f1f24] rounded-[1.5rem] border border-[#474556]/30 overflow-hidden shadow-2xl animate-fade-in h-[520px] sm:h-[640px] md:h-[680px] relative">
+            <div className="bg-[#1f1f24] rounded-[1.5rem] border border-[#474556]/30 overflow-hidden shadow-2xl h-[500px] sm:h-[600px] md:h-[640px] relative">
                <MapContainer
                   center={[8.9833, -79.5167]}
                   zoom={12}
@@ -1133,15 +1306,14 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                   )}
 
                   {filteredAssets.map(asset => {
-                    if (!asset.latitude) return null;
+                    if (!asset.latitude || !asset.longitude) return null;
                     const rol = getAssetRol(asset);
-                    const isUrgent = reminders.some(r => r.assetId === asset.id && r.status === 'urgent');
 
                     return (
                       <Marker
                         key={asset.id}
-                        position={[asset.latitude, asset.longitude || 0]}
-                        icon={getTruckIcon(asset.name, asset.licensePlate || '---', '')}
+                        position={[asset.latitude, asset.longitude]}
+                        icon={getTruckIcon(asset.name, asset.licensePlate || '---')}
                       >
                          <Popup className="telematics-custom-popup">
                             <div className="p-3 min-w-[220px] max-w-[280px] bg-[#121317] text-white rounded-xl space-y-2.5">
@@ -1190,6 +1362,7 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                                       onClick={() => {
                                          setHistoryAssetId(asset.id);
                                          setViewMode('history');
+                                         setFitViewTrigger(t => t + 1);
                                       }}
                                       className="flex-1 py-1.5 bg-[#5d3cfe] hover:bg-[#4d2ee6] text-white rounded-lg text-[8px] font-black uppercase tracking-wider text-center transition-all"
                                    >
@@ -1209,45 +1382,107 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                     );
                   })}
 
-                  {/* Fly camera to selected asset if chosen from drawer */}
+                  {/* Marcador de Mi Ubicación Actual en Mapa en Vivo */}
+                  {userCoords && (
+                    <Marker position={userCoords} icon={getUserIcon()} zIndexOffset={4500}>
+                      <Popup>
+                        <div className="text-xs font-black uppercase text-[#0d0e12]">Tu Ubicación Actual</div>
+                        <div className="text-[10px] font-mono text-[#5d3cfe] font-bold">
+                          {userCoords[0].toFixed(5)}, {userCoords[1].toFixed(5)}
+                        </div>
+                      </Popup>
+                    </Marker>
+                  )}
+
+                  {/* Volar a Mi Ubicación cuando el usuario presiona "Mi Ubicación" */}
+                  {userCoords && userLocFlyTrigger > 0 && (
+                    <FlyToAsset lat={userCoords[0]} lng={userCoords[1]} trigger={userLocFlyTrigger} />
+                  )}
+
+                  {/* Fly camera to selected asset only when selection/trigger changes */}
                   {(() => {
                     const sel = filteredAssets.find(a => a.id === mapSelectedAssetId);
-                    return sel && sel.latitude && sel.longitude ? <FlyToAsset coords={[sel.latitude, sel.longitude]} /> : null;
+                    return sel && sel.latitude && sel.longitude ? (
+                      <FlyToAsset lat={sel.latitude} lng={sel.longitude} trigger={flyTrigger} />
+                    ) : null;
                   })()}
 
-                  {/* Auto-Zoom a la sede seleccionada */}
+                  {/* Auto-Zoom a la sede seleccionada solo al cambiar locationFilter */}
                   {(() => {
-                    const locations: any = {
+                    const locations: Record<string, [number, number]> = {
                       'Panamá Centro': [8.9833, -79.5167],
                       'Colón': [9.35, -79.9],
                       'Chiriquí': [8.4333, -82.4333],
                       'Chorrera': [8.8803, -79.7833]
                     };
                     const center = locations[locationFilter];
-                    return center ? <RecenterMap coords={center} /> : null;
+                    return center ? <RecenterMap lat={center[0]} lng={center[1]} triggerKey={locationFilter} /> : null;
                   })()}
+
+                  {/* Ajustar Vista en Mapa en Vivo (incluye unidades + tu ubicación si está activa) */}
+                  <FitPointsController
+                    points={[
+                      ...filteredAssets
+                        .filter(a => typeof a.latitude === 'number' && typeof a.longitude === 'number' && a.latitude !== 0)
+                        .map(a => [a.latitude as number, a.longitude as number] as [number, number]),
+                      ...(userCoords ? [userCoords] : [])
+                    ]}
+                    trigger={fitViewTrigger}
+                  />
 
                   <CustomZoomControl
                     showTraffic={showTraffic}
                     onToggleTraffic={() => setShowTraffic(!showTraffic)}
-                    onPanic={() => toast.error("Señal SOS bloqueada en modo vista global.")}
+                    onPanic={() => {
+                      if (onOpenEmergencySOS) {
+                        onOpenEmergencySOS();
+                      } else {
+                        const firstAsset = filteredAssets[0] || assets[0];
+                        if (firstAsset) setPanicAsset(firstAsset);
+                        else toast.error("Sin unidades registradas para activar SOS.");
+                      }
+                    }}
                   />
                </MapContainer>
 
                {/* Top-Left HUD Badge */}
                <div className="absolute top-4 left-4 z-[400] flex flex-col gap-2 pointer-events-none">
-                  <div className="bg-[#121317]/90 backdrop-blur-md px-4 py-2 rounded-xl border border-white/15 shadow-2xl flex items-center gap-3 pointer-events-auto">
-                     <div className="w-2.5 h-2.5 bg-[#52ffac] rounded-full animate-pulse shadow-[0_0_8px_#52ffac]" />
+                  <div className="bg-[#121317]/95 px-4 py-2 rounded-xl border border-white/15 shadow-xl flex items-center gap-3 pointer-events-auto">
+                     <div className="w-2.5 h-2.5 bg-[#52ffac] rounded-full shadow-[0_0_8px_#52ffac]" />
                      <div>
                         <span className="text-[10px] font-black text-white uppercase tracking-wider block leading-none">Sat-Link Telemetría</span>
-                        <span className="text-[8px] font-mono text-[#52ffac] mt-0.5 block">{filteredAssets.filter(a => a.latitude).length} unidades en radar</span>
+                        <span className="text-[8px] font-mono text-[#52ffac] mt-0.5 block">
+                          {filteredAssets.filter(a => a.latitude).length} unidades en radar{userCoords ? ' · Mi GPS activo' : ''}
+                        </span>
                      </div>
                   </div>
                </div>
 
+               {/* Botones Mi Ubicación + Ajustar Vista en Mapa en Vivo */}
+               <div className="absolute bottom-5 left-5 z-[400] flex flex-wrap items-center gap-2">
+                 <button
+                   onClick={handleLocateMeOnMap}
+                   disabled={isLocatingUser}
+                   className="px-4 py-2.5 bg-[#52ffac] text-black rounded-xl shadow-xl hover:brightness-110 active:scale-95 transition-all flex items-center gap-2 font-black text-[10px] uppercase border-2 border-[#0d0e12] disabled:opacity-60"
+                   title="Mostrar mi ubicación GPS actual en el mapa"
+                 >
+                   <Navigation className="w-4 h-4" /> {isLocatingUser ? 'Ubicando...' : 'Mi Ubicación'}
+                 </button>
+                 <button
+                   onClick={() => {
+                     setMapSelectedAssetId(null);
+                     setFitViewTrigger(t => t + 1);
+                   }}
+                   className="px-4 py-2.5 bg-white text-black rounded-xl shadow-xl hover:bg-white/90 active:scale-95 transition-all flex items-center gap-2 font-black text-[10px] uppercase border-2 border-[#0d0e12]"
+                   title="Encuadrar todas las unidades en el mapa"
+                 >
+                   <Maximize className="w-4 h-4" /> Ajustar Vista
+                 </button>
+               </div>
+
                {/* Collapsible Telematics Drawer on Right */}
                {mapDrawerOpen ? (
-                  <div className="hidden sm:flex absolute top-4 right-4 bottom-4 w-72 md:w-80 bg-[#121317]/95 backdrop-blur-xl border border-white/15 rounded-2xl shadow-2xl z-[400] flex-col overflow-hidden animate-fade-in">
+                  <div className="hidden sm:flex absolute top-4 right-4 bottom-4 w-72 md:w-80 bg-[#121317]/95 border border-white/15 rounded-2xl shadow-2xl z-[400] flex-col overflow-hidden">
                      <div className="p-3.5 bg-black/50 border-b border-white/10 flex items-center justify-between">
                         <div className="flex items-center gap-2">
                            <Truck className="w-4 h-4 text-[#52ffac]" />
@@ -1278,8 +1513,9 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                                     key={asset.id}
                                     onClick={() => {
                                        setMapSelectedAssetId(asset.id);
+                                       setFlyTrigger(t => t + 1);
                                        if (!asset.latitude) {
-                                          toast("Esta unidad no tiene coordenadas GPS registradas.", { icon: '📍' });
+                                          toast("Esta unidad no tiene coordenadas GPS registradas.", { icon: '📍', id: 'no-gps-toast' });
                                        }
                                     }}
                                     className={`p-2.5 rounded-xl border transition-all cursor-pointer flex flex-col gap-1.5 ${
@@ -1418,7 +1654,7 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                          ) : (
                             paginatedAssets.map((asset) => {
                                const nextKm = (asset.mileage || 0) + 5000;
-                               const isUrgent = reminders.some(r => r.assetId === asset.id && r.status === 'urgent');
+                               const isUrgent = urgentAssetIds.has(asset.id);
                                const rol = getAssetRol(asset);
                                const isCritical = isUrgent || rol < 30;
                                const isTracking = trackingAssetId === asset.id;
@@ -1615,10 +1851,15 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                   {paginatedAssets.map((asset) => {
-                    const isUrgent = reminders.some(r => r.assetId === asset.id && r.status === 'urgent');
+                    const isUrgent = urgentAssetIds.has(asset.id);
                     const rol = getAssetRol(asset);
                     const isCritical = isUrgent || rol < 30;
                     const isTracking = trackingAssetId === asset.id;
+                    const criticalReason = rol < 30
+                      ? `Sensor ROL crítico (${rol}%)`
+                      : asset.nextMaintenanceDate
+                        ? `Mantenimiento pendiente (${String(asset.nextMaintenanceDate).slice(0, 10)})`
+                        : 'Mantenimiento urgente pendiente';
 
                     return (
                       <div
@@ -1667,6 +1908,13 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                              <span className="text-white/20">·</span>
                              <span className="text-[8px] text-[#52ffac] font-bold uppercase">{asset.location || 'Sede Principal'}</span>
                            </div>
+
+                           {isCritical && (
+                             <div className="mb-3 px-3 py-1.5 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center gap-2 text-[9px] font-black uppercase text-rose-300">
+                               <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                               <span className="truncate">{criticalReason}</span>
+                             </div>
+                           )}
 
                            {/* Sensor Virtual ROL Progress Bar */}
                            <div className="mb-4 p-3 bg-black/40 rounded-xl border border-white/5 space-y-2">
@@ -1794,17 +2042,26 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                     const history = asset?.routeHistory || [];
                     const validPoints = [...history].filter(p => p.lat !== 0).sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
 
-                    const activePoint = selectedPointIndex !== null
+                    const activePoint = selectedPointIndex !== null && selectedPointIndex >= 0
                       ? history[history.length - 1 - selectedPointIndex]
                       : validPoints.at(-1);
 
-                    const center: [number, number] = [activePoint?.lat || 8.9833, activePoint?.lng || -79.5167];
+                    const initialCenter: [number, number] = [
+                      activePoint?.lat || asset?.latitude || 8.9833,
+                      activePoint?.lng || asset?.longitude || -79.5167
+                    ];
                     const polylinePoints = validPoints.map(p => [p.lat, p.lng] as [number, number]);
+                    const allHistoryFitPoints: [number, number][] = [
+                      ...polylinePoints,
+                      ...plannedRoute,
+                      ...(asset?.latitude && asset?.longitude ? [[asset.latitude, asset.longitude] as [number, number]] : []),
+                      ...(userCoords ? [userCoords] : [])
+                    ];
 
                     return (
                       <div className="w-full h-full relative z-0 overflow-hidden rounded-l-[1.5rem]">
                         <MapContainer
-                          center={center}
+                          center={initialCenter}
                           zoom={15}
                           scrollWheelZoom={true}
                           style={{ height: '100%', width: '100%', background: '#0d0e12' }}
@@ -1830,15 +2087,15 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
 
                           {/* TRAZADO DE RUTA UNIFICADO (Visible desde el inicio) */}
                           <Polyline
-                            positions={validPoints.map(p => [p.lat, p.lng] as [number, number])}
+                            positions={polylinePoints}
                             color="#52ffac"
                             weight={6}
                             opacity={1}
                             lineJoin="round"
-                            dashArray="1, 10" // Efecto de radar punteado elegante
+                            dashArray="1, 10"
                           />
                           <Polyline
-                            positions={validPoints.map(p => [p.lat, p.lng] as [number, number])}
+                            positions={polylinePoints}
                             color="#52ffac"
                             weight={2}
                             opacity={0.8}
@@ -1866,7 +2123,7 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                             </>
                           )}
 
-                          {/* Marcadores de Paradas (Banderitas) - Limpios y sin amontonarse */}
+                          {/* Marcadores de Paradas (Banderitas) */}
                           {validPoints.map((p, i) => {
                             const isSelected = selectedPointIndex === (validPoints.length - 1 - i);
                             return p.type === 'checkpoint' && (
@@ -1884,54 +2141,64 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                             );
                           })}
 
-                          {/* Marcador de Posición Actual (Camión) - MOVIMIENTO FLUIDO EN TIEMPO REAL */}
-                          {(() => {
-                             const asset = assets.find(a => a.id === historyAssetId);
-                             if (!asset || !asset.latitude || !asset.longitude) return null;
-
-                             return (
-                               <Marker
-                                 position={[asset.latitude, asset.longitude]}
-                                 icon={getTruckIcon(asset.name || 'Unidad', asset.licensePlate || '---', (asset as any).currentStreet || '')}
-                                 zIndexOffset={5000}
-                               >
-                                 <Popup>
-                                   <div className="text-xs font-black uppercase text-[#0d0e12]">Unidad en Movimiento</div>
-                                   <div className="text-[10px] text-[#5d3cfe] font-bold">GPS Satelital Activo</div>
-                                 </Popup>
-                               </Marker>
-                             );
-                          })()}
+                          {/* Marcador de Posición Actual (Camión) */}
+                          {asset && asset.latitude && asset.longitude && (
+                            <Marker
+                              position={[asset.latitude, asset.longitude]}
+                              icon={getTruckIcon(asset.name || 'Unidad', asset.licensePlate || '---')}
+                              zIndexOffset={5000}
+                            >
+                              <Popup>
+                                <div className="text-xs font-black uppercase text-[#0d0e12]">Unidad en Movimiento</div>
+                                <div className="text-[10px] text-[#5d3cfe] font-bold">GPS Satelital Activo</div>
+                              </Popup>
+                            </Marker>
+                          )}
 
                           {/* Marcador de tu Ubicación (Casa/Oficina) */}
                           {userCoords && (
                              <Marker position={userCoords} icon={getUserIcon()} zIndexOffset={4000}>
                                 <Popup>
                                    <div className="text-xs font-black uppercase text-[#0d0e12]">Tu Ubicación Actual</div>
-                                   <div className="text-[10px] opacity-60 text-[#0d0e12]">Punto de Partida de Guía</div>
+                                   <div className="text-[10px] opacity-60 text-[#0d0e12]">
+                                     {userCoords[0].toFixed(5)}, {userCoords[1].toFixed(5)}
+                                   </div>
                                 </Popup>
                              </Marker>
+                          )}
+                          {userCoords && userLocFlyTrigger > 0 && (
+                            <FlyToAsset lat={userCoords[0]} lng={userCoords[1]} trigger={userLocFlyTrigger} />
                           )}
 
                           <MapClickHandler onMapClick={async (lat, lng) => {
                             setManualStopData({ lat, lng });
                           }} />
 
-                          <RecenterMap coords={center} />
-                          {selectedPointIndex === -1 && <FitBounds points={polylinePoints} />}
-                          {selectedPointIndex === -2 && <FitBounds points={plannedRoute} />}
+                          {/* Solo recentrar cuando el usuario toca una parada específica del Timeline */}
+                          {selectedPointIndex !== null && selectedPointIndex >= 0 && activePoint?.lat && activePoint?.lng && (
+                            <RecenterMap lat={activePoint.lat} lng={activePoint.lng} triggerKey={selectedPointIndex} />
+                          )}
+                          {/* Controlador real de Ajustar Vista y Ruta Trazada */}
+                          <FitPointsController
+                            points={selectedPointIndex === -2 && plannedRoute.length > 0 ? plannedRoute : allHistoryFitPoints}
+                            trigger={fitViewTrigger}
+                          />
                           <CustomZoomControl
                             showTraffic={showTraffic}
                             onToggleTraffic={() => setShowTraffic(!showTraffic)}
                             onPanic={() => {
-                              const asset = assets.find(a => a.id === historyAssetId);
                               if (asset) setPanicAsset(asset);
                             }}
                           />
                         </MapContainer>
 
                         <MapActionButtons
-                           onAdjust={() => setSelectedPointIndex(-1)}
+                           onLocateMe={handleLocateMeOnMap}
+                           isLocatingUser={isLocatingUser}
+                           onAdjust={() => {
+                             setSelectedPointIndex(null);
+                             setFitViewTrigger(t => t + 1);
+                           }}
                            hasPlannedRoute={plannedRoute.length > 0}
                            onClearPlannedRoute={() => {
                               handleClearPlannedRoute();
@@ -2047,17 +2314,28 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                   )}
                </div>
 
-               <div className="w-full lg:w-[450px] bg-[#1a1b20] border-l border-[#474556]/30 flex flex-col shadow-2xl">
-                  <header className="px-4 py-3 sm:px-5 sm:py-4 border-b border-[#474556]/30 flex justify-between items-center bg-[#1c1d24] gap-2">
-                     <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                        <button onClick={() => { handleClearPlannedRoute(); setViewMode('table'); }} className="p-2 hover:bg-white/5 rounded-xl text-[#c8c4d9] transition-all shrink-0"><ChevronLeft className="w-4 h-4" /></button>
-                        <div className="min-w-0">
-                           <h4 className="text-xs font-black text-white uppercase tracking-tight truncate">Timeline Logístico</h4>
-                           <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                              <p className="text-[8px] text-[#52ffac] font-black uppercase tracking-wider truncate">Conductor: {assets.find(a => a.id === historyAssetId)?.driverName || 'No Asignado'}</p>
-                              <span className="text-white/20">|</span>
-                              <p className="text-[8px] text-[#00d2ff] font-black uppercase tracking-wider flex items-center gap-1">
-                                 <Navigation className="w-2.5 h-2.5 shrink-0" /> Total: {
+               <div className="w-full lg:w-[450px] bg-[#1a1b20] border-l border-[#474556]/30 flex flex-col shadow-2xl overflow-hidden">
+                  <header className="px-4 py-3.5 border-b border-[#474556]/30 bg-[#1c1d24] space-y-3 shrink-0">
+                     {/* Fila 1: Volver + Título completo + Conductor / Total */}
+                     <div className="flex items-start gap-2.5 min-w-0">
+                        <button
+                          onClick={() => { handleClearPlannedRoute(); setViewMode('grid'); }}
+                          className="p-2 bg-white/5 hover:bg-white/10 rounded-xl text-[#c8c4d9] hover:text-white transition-all shrink-0 mt-0.5"
+                          title="Volver a la Flota"
+                        >
+                          <ChevronLeft className="w-4 h-4" />
+                        </button>
+                        <div className="min-w-0 flex-1">
+                           <h4 className="text-sm font-black text-white uppercase tracking-tight leading-tight">
+                             Timeline Logístico
+                           </h4>
+                           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1">
+                              <p className="text-[10px] text-[#52ffac] font-black uppercase tracking-wider leading-tight">
+                                Conductor: {assets.find(a => a.id === historyAssetId)?.driverName || 'No Asignado'}
+                              </p>
+                              <span className="text-white/20">•</span>
+                              <p className="text-[10px] text-[#00d2ff] font-black uppercase tracking-wider flex items-center gap-1 leading-tight">
+                                 <Navigation className="w-3 h-3 shrink-0" /> Total: {
                                    (() => {
                                       const history = assets.find(a => a.id === historyAssetId)?.routeHistory || [];
                                       const checkpoints = history.filter(p => p.type === 'checkpoint');
@@ -2072,37 +2350,48 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                            </div>
                         </div>
                      </div>
-                     <div className="flex items-center gap-1.5 shrink-0">
+
+                     {/* Fila 2: Barra completa de 3 acciones sin cortes */}
+                     <div className="grid grid-cols-3 gap-2">
                         <button
                           onClick={() => {
-                            toast("Haz clic en el mapa de la izquierda para situar la parada.", { icon: '📍', duration: 4000 });
+                            toast("Haz clic en el mapa de la izquierda para situar la parada.", { icon: '📍', duration: 4000, id: 'add-stop-hint' });
                           }}
-                          className="p-2 bg-[#52ffac]/15 hover:bg-[#52ffac] text-[#52ffac] hover:text-black border border-[#52ffac]/30 rounded-xl transition-all shadow-md flex items-center gap-1 active:scale-95 shrink-0"
+                          className="py-2 px-2.5 bg-[#52ffac]/15 hover:bg-[#52ffac] text-[#52ffac] hover:text-black border border-[#52ffac]/30 rounded-xl transition-all flex items-center justify-center gap-1.5 active:scale-95"
                           title="Añadir Parada en el Mapa"
                         >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span className="text-[8px] font-black uppercase hidden sm:inline">Parada</span>
+                          <Plus className="w-3.5 h-3.5 shrink-0" />
+                          <span className="text-[9px] font-black uppercase truncate">Parada</span>
                         </button>
-                        <button onClick={() => {
-                           const history = assets.find(a => a.id === historyAssetId)?.routeHistory;
-                           if (history && history.length > 0) {
-                              const validPoints = history.filter(p => p.lat !== 0);
-                              if (validPoints.length > 0) {
-                                 const origin = `${validPoints[0].lat},${validPoints[0].lng}`;
-                                 const destination = `${validPoints[validPoints.length-1].lat},${validPoints[validPoints.length-1].lng}`;
-                                 const waypoints = validPoints.slice(1, -1).map(p => `${p.lat},${p.lng}`).join('|');
-                                 const url = `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${destination}&waypoints=${waypoints}&travelmode=driving`;
-                                 window.open(url, '_blank');
-                              }
-                           } else {
-                              toast.error("Sin datos para trazar recorrido.");
-                           }
-                        }} className="p-2 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500 hover:text-black border border-emerald-500/20 rounded-xl transition-all shadow-md flex items-center gap-1 shrink-0" title="Ver Recorrido en Google Maps">
-                           <Globe className="w-3.5 h-3.5" />
-                           <span className="text-[8px] font-black uppercase hidden sm:inline">Recorrido</span>
+                        <button
+                          onClick={() => {
+                             const history = assets.find(a => a.id === historyAssetId)?.routeHistory;
+                             if (history && history.length > 0) {
+                                const validPoints = history.filter(p => p.lat !== 0);
+                                if (validPoints.length > 0) {
+                                   const origin = `${validPoints[0].lat},${validPoints[0].lng}`;
+                                   const destination = `${validPoints[validPoints.length-1].lat},${validPoints[validPoints.length-1].lng}`;
+                                   const waypoints = validPoints.slice(1, -1).map(p => `${p.lat},${p.lng}`).join('|');
+                                   const url = `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${destination}&waypoints=${waypoints}&travelmode=driving`;
+                                   window.open(url, '_blank');
+                                }
+                             } else {
+                                toast.error("Sin datos para trazar recorrido.");
+                             }
+                          }}
+                          className="py-2 px-2.5 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500 hover:text-black border border-emerald-500/25 rounded-xl transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                          title="Ver Recorrido en Google Maps"
+                        >
+                           <Globe className="w-3.5 h-3.5 shrink-0" />
+                           <span className="text-[9px] font-black uppercase truncate">Recorrido</span>
                         </button>
-                        <button onClick={() => { const asset = assets.find(a => a.id === historyAssetId); if (asset) handleExportRoute(asset); }} className="p-2 bg-[#5d3cfe]/10 text-[#c7bfff] hover:bg-[#5d3cfe] hover:text-white border border-[#5d3cfe]/20 rounded-xl transition-all shadow-md shrink-0" title="Exportar Bitácora a Excel">
-                           <FileText className="w-3.5 h-3.5" />
+                        <button
+                          onClick={() => { const asset = assets.find(a => a.id === historyAssetId); if (asset) handleExportRoute(asset); }}
+                          className="py-2 px-2.5 bg-[#5d3cfe]/15 text-[#c7bfff] hover:bg-[#5d3cfe] hover:text-white border border-[#5d3cfe]/30 rounded-xl transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                          title="Exportar Bitácora a Excel"
+                        >
+                           <FileText className="w-3.5 h-3.5 shrink-0" />
+                           <span className="text-[9px] font-black uppercase truncate">Excel</span>
                         </button>
                      </div>
                   </header>
@@ -2295,6 +2584,7 @@ export default function FleetDashboard({ assets, reminders, onManageAsset, onBul
                </div>
             </div>
           )}
+          </div>
         </>
       )}
 
@@ -2793,32 +3083,45 @@ function MapResizer() {
   return null;
 }
 
-function FlyToAsset({ coords }: { coords: [number, number] | null }) {
+function FlyToAsset({ lat, lng, trigger }: { lat: number; lng: number; trigger: number }) {
   const map = useMap();
   useEffect(() => {
-    if (coords && coords[0] !== 0 && coords[1] !== 0) {
-      map.flyTo(coords, 15, { duration: 1.2 });
+    if (lat && lng) {
+      map.flyTo([lat, lng], 15, { duration: 0.7 });
     }
-  }, [coords, map]);
+  }, [lat, lng, trigger, map]);
   return null;
 }
 
-function RecenterMap({ coords }: { coords: [number, number] }) {
+function RecenterMap({ lat, lng, triggerKey }: { lat: number; lng: number; triggerKey: string | number }) {
   const map = useMap();
   useEffect(() => {
-    map.setView(coords);
-  }, [coords]);
+    if (lat && lng) {
+      map.setView([lat, lng], map.getZoom(), { animate: true });
+    }
+  }, [lat, lng, triggerKey, map]);
   return null;
 }
 
-function FitBounds({ points }: { points: [number, number][] }) {
+function FitPointsController({ points, trigger }: { points: [number, number][]; trigger: number }) {
   const map = useMap();
+  const pointsRef = useRef(points);
+  pointsRef.current = points;
+
   useEffect(() => {
-    if (points.length > 0) {
-      const bounds = L.latLngBounds(points);
-      map.fitBounds(bounds, { padding: [50, 50] });
+    if (trigger === 0) return;
+    const valid = pointsRef.current.filter(([lat, lng]) => Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0));
+    if (valid.length === 0) {
+      map.flyTo([8.9833, -79.5167], 12, { duration: 0.5 });
+      toast("Sin coordenadas GPS registradas; centrando vista en Panamá.", { icon: '🗺️', id: 'fit-view-toast' });
+    } else if (valid.length === 1) {
+      map.flyTo(valid[0], 15, { duration: 0.5 });
+    } else {
+      const bounds = L.latLngBounds(valid);
+      map.fitBounds(bounds, { padding: [55, 55], maxZoom: 16, animate: true });
     }
-  }, [points]);
+  }, [trigger, map]);
+
   return null;
 }
 
@@ -2833,30 +3136,26 @@ function CustomZoomControl({ showTraffic, onToggleTraffic, onPanic }: any) {
   }, []);
 
   return (
-    <div ref={containerRef} className="absolute top-1/2 -translate-y-1/2 left-6 z-[1000] flex flex-col gap-3">
+    <div ref={containerRef} className="absolute top-1/2 -translate-y-1/2 left-4 z-[1000] flex flex-col gap-2.5">
        <button
-         onClick={(e) => {
-           onToggleTraffic();
-         }}
-         className={`p-4 rounded-2xl shadow-2xl border-4 border-[#0d0e12] transition-all ${showTraffic ? 'bg-[#52ffac] text-black' : 'bg-white text-black'}`}
+         onClick={() => onToggleTraffic()}
+         className={`p-3 rounded-xl shadow-xl border-2 border-[#0d0e12] transition-all active:scale-95 ${showTraffic ? 'bg-[#52ffac] text-black' : 'bg-white text-black'}`}
          title="Tráfico en Tiempo Real"
        >
-          <Activity className="w-6 h-6" />
+          <Activity className="w-5 h-5" />
        </button>
        <button
-         onClick={(e) => {
-           onPanic();
-         }}
-         className="p-4 bg-rose-600 text-white rounded-2xl shadow-2xl border-4 border-[#0d0e12] animate-pulse"
+         onClick={() => onPanic()}
+         className="p-3 bg-rose-600 text-white rounded-xl shadow-xl border-2 border-[#0d0e12] active:scale-95"
          title="BOTÓN DE PÁNICO"
        >
-          <AlertTriangle className="w-6 h-6" />
+          <AlertTriangle className="w-5 h-5" />
        </button>
     </div>
   );
 }
 
-function MapActionButtons({ onAdjust, onClear, hasPoints, hasPlannedRoute, onClearPlannedRoute }: any) {
+function MapActionButtons({ onAdjust, onClear, hasPoints, onLocateMe, isLocatingUser }: any) {
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -2866,28 +3165,41 @@ function MapActionButtons({ onAdjust, onClear, hasPoints, hasPlannedRoute, onCle
   }, []);
 
   return (
-    <div ref={containerRef} className="absolute bottom-8 right-8 flex flex-col gap-3 z-[400]">
+    <div ref={containerRef} className="absolute bottom-5 right-5 flex flex-col gap-2 z-[400]">
+       {onLocateMe && (
+         <button
+           onClick={onLocateMe}
+           disabled={isLocatingUser}
+           className="px-4 py-2.5 bg-[#52ffac] text-black rounded-xl shadow-xl hover:brightness-110 active:scale-95 transition-all flex items-center justify-center gap-2 font-black text-[10px] uppercase border-2 border-[#0d0e12] disabled:opacity-60"
+         >
+            <Navigation className="w-4 h-4" /> {isLocatingUser ? 'Ubicando...' : 'Mi Ubicación'}
+         </button>
+       )}
        <button
          onClick={onAdjust}
-         className="p-5 bg-white text-black rounded-[1.5rem] shadow-2xl hover:scale-105 transition-all flex items-center justify-center gap-3 font-black text-[11px] uppercase border-4 border-[#0d0e12] min-w-[160px]"
+         className="px-4 py-2.5 bg-white text-black rounded-xl shadow-xl hover:bg-white/90 active:scale-95 transition-all flex items-center justify-center gap-2 font-black text-[10px] uppercase border-2 border-[#0d0e12]"
        >
-          <Maximize className="w-5 h-5" /> Ajustar Vista
+          <Maximize className="w-4 h-4" /> Ajustar Vista
        </button>
 
        {hasPoints && (
          <button
            onClick={onClear}
-           className="p-5 bg-rose-600 text-white rounded-[1.5rem] shadow-2xl hover:scale-105 transition-all flex items-center justify-center gap-3 font-black text-[11px] uppercase border-4 border-rose-900 min-w-[160px]"
+           className="px-4 py-2.5 bg-rose-600 text-white rounded-xl shadow-xl hover:bg-rose-500 active:scale-95 transition-all flex items-center justify-center gap-2 font-black text-[10px] uppercase border-2 border-rose-900"
          >
-            <Trash2 className="w-5 h-5" /> Limpiar Ruta
+            <Trash2 className="w-4 h-4" /> Limpiar Ruta
          </button>
        )}
     </div>
   );
 }
 
-
+const flagIconCache = new Map<string, L.DivIcon>();
 const getFlagIcon = (label: string, isSelected: boolean) => {
+  const key = `${label}|${isSelected ? '1' : '0'}`;
+  const cached = flagIconCache.get(key);
+  if (cached) return cached;
+
   const isBodega = label.toUpperCase().includes('BODEGA') || label.toUpperCase().includes('ORIGEN');
   const accentGradient = isSelected
     ? 'bg-gradient-to-br from-[#52ffac] to-[#38d489]'
@@ -2897,28 +3209,22 @@ const getFlagIcon = (label: string, isSelected: boolean) => {
   const dotColor = isSelected ? 'bg-black' : isBodega ? 'bg-[#5d3cfe]' : 'bg-amber-400';
   const borderColor = isSelected ? 'border-[#52ffac]' : isBodega ? 'border-[#5d3cfe]/50' : 'border-amber-400/50';
 
-  return L.divIcon({
+  const icon = L.divIcon({
     className: 'custom-div-icon',
     html: `
-      <div class="flex flex-col items-center select-none cursor-pointer group" style="filter: drop-shadow(0 6px 14px rgba(0,0,0,0.6));">
-        <!-- Floating Glassmorphic Label -->
-        <div class="px-2.5 py-1 rounded-xl ${isSelected ? 'bg-[#52ffac] text-black shadow-[0_0_20px_#52ffac] border-2 border-black' : `bg-[#181920]/95 text-white border ${borderColor} shadow-2xl`} mb-1 flex items-center gap-1.5 whitespace-nowrap backdrop-blur-md">
-          <span class="w-1.5 h-1.5 rounded-full ${dotColor} ${isSelected ? 'animate-ping' : 'animate-pulse'} shrink-0"></span>
+      <div class="flex flex-col items-center select-none cursor-pointer group">
+        <div class="px-2.5 py-1 rounded-xl ${isSelected ? 'bg-[#52ffac] text-black border-2 border-black' : `bg-[#181920]/95 text-white border ${borderColor} shadow-lg`} mb-1 flex items-center gap-1.5 whitespace-nowrap">
+          <span class="w-1.5 h-1.5 rounded-full ${dotColor} shrink-0"></span>
           <span class="text-[9px] font-black uppercase tracking-wider">${label}</span>
         </div>
-
-        <!-- 3D Waypoint Pin -->
         <div class="relative flex flex-col items-center">
-          <div class="w-8 h-8 ${accentGradient} rounded-full border-2 border-white shadow-xl flex items-center justify-center ${isSelected ? 'text-black' : 'text-white'} transition-transform group-hover:scale-110">
+          <div class="w-8 h-8 ${accentGradient} rounded-full border-2 border-white shadow-lg flex items-center justify-center ${isSelected ? 'text-black' : 'text-white'}">
             ${isBodega ? `
               <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"></path>
                 <path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"></path>
                 <path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"></path>
-                <path d="M10 6h4"></path>
-                <path d="M10 10h4"></path>
-                <path d="M10 14h4"></path>
-                <path d="M10 18h4"></path>
+                <path d="M10 6h4"></path><path d="M10 10h4"></path><path d="M10 14h4"></path><path d="M10 18h4"></path>
               </svg>
             ` : `
               <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
@@ -2927,43 +3233,56 @@ const getFlagIcon = (label: string, isSelected: boolean) => {
               </svg>
             `}
           </div>
-          <!-- Pin Pointer Needle Tip -->
           <div class="w-0 h-0 border-l-[5px] border-l-transparent border-r-[5px] border-r-transparent border-t-[6px] border-t-white -mt-0.5"></div>
-          <!-- Ground GPS Contact Shadow -->
-          <div class="w-2.5 h-1 bg-black/60 rounded-full mt-0.5 blur-[0.5px]"></div>
         </div>
       </div>
     `,
     iconSize: [140, 64],
     iconAnchor: [70, 62]
   });
+  flagIconCache.set(key, icon);
+  return icon;
 };
 
-const getTruckIcon = (name: string, plate: string, street: string) => L.divIcon({
-  className: 'custom-div-icon',
-  html: `
-    <div class="flex flex-col items-center select-none cursor-pointer">
-       <div class="bg-[#18191f]/95 backdrop-blur-md px-2.5 py-1 rounded-xl border border-white/20 shadow-2xl mb-1 flex flex-col items-center whitespace-nowrap min-w-[70px]">
-          <p class="text-[9px] font-black text-white uppercase tracking-tight leading-tight">${name}</p>
-          <p class="text-[8px] font-mono font-bold text-[#52ffac] tracking-wider leading-none mt-0.5">${plate}</p>
-       </div>
-       <div class="relative flex items-center justify-center">
-          <span class="absolute w-10 h-10 rounded-full bg-[#5d3cfe]/40 animate-ping"></span>
-          <div class="w-9 h-9 bg-gradient-to-tr from-[#5d3cfe] to-[#7952ff] rounded-2xl border-2 border-white shadow-2xl flex items-center justify-center text-white z-10">
-             <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 17h4V5H2v12h3m10 0h2l3-3v-4h-5v7Z"></path><circle cx="7.5" cy="17.5" r="2.5"></circle><circle cx="17.5" cy="17.5" r="2.5"></circle></svg>
-          </div>
-       </div>
-    </div>
-  `,
-  iconSize: [90, 70],
-  iconAnchor: [45, 65]
-});
+const truckIconCache = new Map<string, L.DivIcon>();
+const getTruckIcon = (name: string, plate: string) => {
+  const key = `${name}|${plate}`;
+  const cached = truckIconCache.get(key);
+  if (cached) return cached;
 
-const getUserIcon = () => L.divIcon({
-  className: 'custom-div-icon',
-  html: `<div class="w-8 h-8 bg-[#52ffac] rounded-full border-4 border-[#0d0e12] shadow-2xl flex items-center justify-center text-black">
-    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg>
-  </div>`,
-  iconSize: [32, 32],
-  iconAnchor: [16, 16]
-});
+  const icon = L.divIcon({
+    className: 'custom-div-icon',
+    html: `
+      <div class="flex flex-col items-center select-none cursor-pointer">
+         <div class="bg-[#18191f]/95 px-2.5 py-1 rounded-xl border border-white/20 shadow-lg mb-1 flex flex-col items-center whitespace-nowrap min-w-[70px]">
+            <p class="text-[9px] font-black text-white uppercase tracking-tight leading-tight">${name}</p>
+            <p class="text-[8px] font-mono font-bold text-[#52ffac] tracking-wider leading-none mt-0.5">${plate}</p>
+         </div>
+         <div class="relative flex items-center justify-center">
+            <div class="w-9 h-9 bg-gradient-to-tr from-[#5d3cfe] to-[#7952ff] rounded-2xl border-2 border-white shadow-lg flex items-center justify-center text-white">
+               <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 17h4V5H2v12h3m10 0h2l3-3v-4h-5v7Z"></path><circle cx="7.5" cy="17.5" r="2.5"></circle><circle cx="17.5" cy="17.5" r="2.5"></circle></svg>
+            </div>
+         </div>
+      </div>
+    `,
+    iconSize: [90, 70],
+    iconAnchor: [45, 65]
+  });
+  truckIconCache.set(key, icon);
+  return icon;
+};
+
+let userIconSingleton: L.DivIcon | null = null;
+const getUserIcon = () => {
+  if (!userIconSingleton) {
+    userIconSingleton = L.divIcon({
+      className: 'custom-div-icon',
+      html: `<div class="w-8 h-8 bg-[#52ffac] rounded-full border-4 border-[#0d0e12] shadow-lg flex items-center justify-center text-black">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg>
+      </div>`,
+      iconSize: [32, 32],
+      iconAnchor: [16, 16]
+    });
+  }
+  return userIconSingleton;
+};

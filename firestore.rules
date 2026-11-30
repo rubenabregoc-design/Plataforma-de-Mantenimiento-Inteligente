@@ -38,7 +38,7 @@ service cloud.firestore {
     //    - reviewCount: number
     //
     // 4. requests/{requestId}:
-    //    - clientId: string (customer uid)
+    //    - clientId: string (customer uid, immutable)
     //    - techUserId?: string (assigned technician uid)
     //    - techId?: string
     //    - assetId: string
@@ -46,9 +46,11 @@ service cloud.firestore {
     //    - description: string
     //    - status: 'pending' | 'quoted' | 'accepted' | 'executing' | 'completed' | 'rated' | 'rejected' | 'disputed' | 'cancelled' | 'open_bidding' | 'pending_verification'
     //    - isPublic?: bool
+    //    - bids?: list<map> (max 50; append-only by role=='tech' while status=='open_bidding'; fields: techId, techUserId?, techName, price, time?, timestamp?, notes?, message?, description?, eta?, estimatedTime?, techCategory?, techRating?, rating?, techPhone?, techCompanyName?, isVerified?, verified?, scheduledDate?, scheduledTime?, warrantyDays?, id?, createdAt?)
     //    - price?: number
-    //    - amountPaid?: number
-    //    - escrowStatus?: string
+    //    - amountPaid?: number (server/admin-only financial settlement field)
+    //    - escrowStatus?: string (server/admin-only financial settlement field)
+    //    - walletCredited?: bool (server/admin-only financial settlement field)
     //    - clientSignature?: string
     //
     // 5. assets/{assetId}:
@@ -150,6 +152,28 @@ service cloud.firestore {
              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.companyId == targetCompanyId;
     }
 
+    // Validates if the authenticated user is a registered technician
+    function isTechnician() {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'tech';
+    }
+
+    // Validates if the authenticated user is the assigned technician on a service request
+    // Checks techUserId directly, or falls back to verifying ownership of technicians/{techId}
+    function isAssignedTech(reqData) {
+      return isSignedIn() && (
+        ('techUserId' in reqData && reqData.techUserId == request.auth.uid) ||
+        (
+          'techId' in reqData &&
+          reqData.techId is string &&
+          reqData.techId != 'open_market' &&
+          exists(/databases/$(database)/documents/technicians/$(reqData.techId)) &&
+          get(/databases/$(database)/documents/technicians/$(reqData.techId)).data.userId == request.auth.uid
+        )
+      );
+    }
+
     // String length boundary validation to block Resource Exhaustion / 1MB DoS attacks
     function isValidString(val, minLen, maxLen) {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
@@ -207,8 +231,69 @@ service cloud.firestore {
              isValidOptionalString(data, 'profileImage', 0, 800000);
     }
 
+    function isValidBid(bid) {
+      return bid is map &&
+             bid.keys().hasOnly([
+               'id', 'techId', 'techUserId', 'techName', 'techCategory', 'techRating',
+               'rating', 'techPhone', 'techCompanyName', 'isVerified', 'verified',
+               'price', 'time', 'eta', 'estimatedTime', 'notes', 'message', 'description',
+               'scheduledDate', 'scheduledTime', 'warrantyDays', 'timestamp', 'createdAt'
+             ]) &&
+             'techId' in bid && isValidString(bid.techId, 1, 120) &&
+             'techName' in bid && isValidString(bid.techName, 1, 150) &&
+             'price' in bid && bid.price is number && bid.price > 0 && bid.price <= 1000000 &&
+             (!('techUserId' in bid) || bid.techUserId == request.auth.uid) &&
+             isValidOptionalString(bid, 'id', 0, 120) &&
+             isValidOptionalString(bid, 'techCategory', 0, 80) &&
+             isValidOptionalString(bid, 'techPhone', 0, 60) &&
+             isValidOptionalString(bid, 'techCompanyName', 0, 150) &&
+             isValidOptionalString(bid, 'time', 0, 100) &&
+             isValidOptionalString(bid, 'eta', 0, 100) &&
+             isValidOptionalString(bid, 'estimatedTime', 0, 100) &&
+             isValidOptionalString(bid, 'notes', 0, 1000) &&
+             isValidOptionalString(bid, 'message', 0, 1000) &&
+             isValidOptionalString(bid, 'description', 0, 1000) &&
+             isValidOptionalString(bid, 'scheduledDate', 0, 40) &&
+             isValidOptionalString(bid, 'scheduledTime', 0, 40) &&
+             (!('rating' in bid) || bid.rating == null || (bid.rating is number && bid.rating >= 0 && bid.rating <= 5)) &&
+             (!('techRating' in bid) || bid.techRating == null || (bid.techRating is number && bid.techRating >= 0 && bid.techRating <= 5)) &&
+             (!('warrantyDays' in bid) || bid.warrantyDays == null || (bid.warrantyDays is number && bid.warrantyDays >= 0 && bid.warrantyDays <= 3650)) &&
+             (!('isVerified' in bid) || bid.isVerified == null || bid.isVerified is bool) &&
+             (!('verified' in bid) || bid.verified == null || bid.verified is bool) &&
+             (!('timestamp' in bid) || bid.timestamp is timestamp || isValidString(bid.timestamp, 1, 60)) &&
+             (!('createdAt' in bid) || bid.createdAt is timestamp || isValidString(bid.createdAt, 1, 60));
+    }
+
+    function isValidOpenBidAppend(prevData, nextData) {
+      let prevBids = ('bids' in prevData && prevData.bids is list) ? prevData.bids : [];
+      return 'bids' in nextData &&
+             nextData.bids is list &&
+             nextData.bids.size() == prevBids.size() + 1 &&
+             nextData.bids.size() <= 50 &&
+             prevBids.concat([nextData.bids[nextData.bids.size() - 1]]) == nextData.bids &&
+             isValidBid(nextData.bids[nextData.bids.size() - 1]);
+    }
+
+    function isValidClientRequestTransition(prevStatus, nextStatus) {
+      return nextStatus == prevStatus ||
+             (prevStatus == 'open_bidding' && nextStatus in ['quoted', 'cancelled']) ||
+             (prevStatus == 'pending' && nextStatus == 'cancelled') ||
+             (prevStatus == 'quoted' && nextStatus in ['accepted', 'rejected', 'cancelled']) ||
+             (prevStatus == 'pending_verification' && nextStatus == 'cancelled') ||
+             (prevStatus == 'accepted' && nextStatus in ['cancelled', 'disputed']) ||
+             (prevStatus == 'executing' && nextStatus in ['completed', 'accepted', 'cancelled', 'disputed']) ||
+             (prevStatus == 'completed' && nextStatus == 'rated');
+    }
+
+    function isValidTechRequestTransition(prevStatus, nextStatus) {
+      return nextStatus == prevStatus ||
+             (prevStatus == 'pending' && nextStatus == 'quoted') ||
+             (prevStatus == 'accepted' && nextStatus == 'executing') ||
+             (prevStatus == 'executing' && nextStatus == 'completed');
+    }
+
     function isValidRequest(data) {
-      return data.clientId is string &&
+      return isValidString(data.clientId, 1, 150) &&
              isValidString(data.assetName, 1, 150) &&
              isValidString(data.description, 1, 4000) &&
              data.status in [
@@ -216,8 +301,17 @@ service cloud.firestore {
                'completed', 'rated', 'rejected', 'disputed',
                'cancelled', 'open_bidding', 'pending_verification'
              ] &&
-             (!('price' in data) || (data.price is number && data.price >= 0)) &&
-             isValidOptionalString(data, 'clientSignature', 0, 50000);
+             (!('price' in data) || data.price == null || (data.price is number && data.price >= 0 && data.price <= 10000000)) &&
+             (!('rating' in data) || data.rating == null || (data.rating is number && data.rating >= 0 && data.rating <= 5)) &&
+             (!('bids' in data) || data.bids == null || (data.bids is list && data.bids.size() <= 50)) &&
+             (!('materials' in data) || data.materials == null || (data.materials is list && data.materials.size() <= 100)) &&
+             (!('checklist' in data) || data.checklist == null || (data.checklist is list && data.checklist.size() <= 100)) &&
+             isValidOptionalString(data, 'clientSignature', 0, 50000) &&
+             isValidOptionalString(data, 'comment', 0, 2000) &&
+             isValidOptionalString(data, 'techNotes', 0, 4000) &&
+             isValidOptionalString(data, 'rejectionReason', 0, 2000) &&
+             isValidOptionalString(data, 'cancellationReason', 0, 2000) &&
+             isValidOptionalString(data, 'issueDescription', 0, 2000);
     }
 
     function isValidAsset(data) {
@@ -384,22 +478,53 @@ service cloud.firestore {
           request.resource.data.status in ['pending', 'open_bidding', 'quoted'] &&
           (!('amountPaid' in request.resource.data) || request.resource.data.amountPaid == 0) &&
           (!('escrowStatus' in request.resource.data) || request.resource.data.escrowStatus == 'pending') &&
+          (!('walletCredited' in request.resource.data) || request.resource.data.walletCredited == false) &&
           isValidRequest(request.resource.data)
         )
       );
 
-      // Actualización: Solo cliente, coordinador corporativo o técnico asignado. Prohibir cambio directo a 'completed' y campos financieros
+      // Actualización:
+      // 1. Admin: control total.
+      // 2. Cliente / Coordinador corporativo: transiciones válidas (incluido executing -> completed y completed -> rated),
+      //    con clientId inmutable y campos financieros de liquidación protegidos.
+      // 3. Técnico asignado: transiciones válidas (pending -> quoted, accepted -> executing, executing -> completed),
+      //    sin reasignar ownership, sin alterar precio al finalizar y sin tocar campos financieros de liquidación.
+      // 4. Subasta Abierta (open_bidding): técnicos registrados (distintos al cliente) solo pueden anexar
+      //    una oferta válida en 'bids' sin alterar ofertas previas ni ningún otro campo.
       allow update: if isSignedIn() && (
         isAdmin() ||
         (
           (
             resource.data.clientId == request.auth.uid ||
-            isSameCompany(resource.data.clientId) ||
-            resource.data.techUserId == request.auth.uid
+            isSameCompany(resource.data.clientId)
           ) &&
           request.resource.data.clientId == resource.data.clientId &&
-          request.resource.data.status != 'completed' &&
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['escrowStatus', 'amountPaid']) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['escrowStatus', 'amountPaid', 'walletCredited']) &&
+          isValidClientRequestTransition(resource.data.status, request.resource.data.status) &&
+          isValidRequest(request.resource.data)
+        ) ||
+        (
+          isAssignedTech(resource.data) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'clientId', 'techId', 'techUserId', 'escrowStatus', 'amountPaid', 'walletCredited'
+          ]) &&
+          isValidTechRequestTransition(resource.data.status, request.resource.data.status) &&
+          (
+            request.resource.data.status != 'completed' ||
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['price', 'commission', 'technicianEarnings'])
+          ) &&
+          (
+            !(resource.data.status in ['completed', 'rated']) ||
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['price', 'commission', 'technicianEarnings', 'rating', 'comment', 'clientSignature'])
+          ) &&
+          isValidRequest(request.resource.data)
+        ) ||
+        (
+          isTechnician() &&
+          resource.data.status == 'open_bidding' &&
+          resource.data.clientId != request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bids']) &&
+          isValidOpenBidAppend(resource.data, request.resource.data) &&
           isValidRequest(request.resource.data)
         )
       );

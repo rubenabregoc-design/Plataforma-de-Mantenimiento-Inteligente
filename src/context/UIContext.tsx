@@ -69,6 +69,10 @@ interface UIContextType {
     driver: string;
   };
   setTab: (role: 'client' | 'tech' | 'admin' | 'driver', tab: string) => void;
+
+  // Deep-link focus (e.g. al tocar una notificación de mantenimiento en el celular)
+  focusedAssetId: string | null;
+  setFocusedAssetId: (assetId: string | null) => void;
 }
 
 const UIContext = createContext<UIContextType | undefined>(undefined);
@@ -98,19 +102,29 @@ export const UIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     admin: 'finance',
     driver: 'cockpit'
   });
+  const [focusedAssetId, setFocusedAssetId] = useState<string | null>(null);
 
   const openModal = (name: keyof UIContextType['modals'], data?: any) => {
-    if (data) {
-      setActiveData(prev => ({
-        ...prev,
-        ...data
-      }));
-    }
+    setActiveData(prev => {
+      const next = { ...prev };
+      // Al abrir el modal de activo sin pasar un equipo, siempre limpiar el activo previo
+      // para evitar intentar editar/actualizar un equipo viejo o ya eliminado
+      if (name === 'asset' && (!data || !data.asset)) {
+        next.asset = null;
+      }
+      if (data) {
+        Object.assign(next, data);
+      }
+      return next;
+    });
     setModals(prev => ({ ...prev, [name]: true }));
   };
 
   const closeModal = (name: keyof UIContextType['modals']) => {
     setModals(prev => ({ ...prev, [name]: false }));
+    if (name === 'asset') {
+      setActiveData(prev => ({ ...prev, asset: null }));
+    }
   };
 
   const closeAllModals = () => {
@@ -118,6 +132,7 @@ export const UIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       ...acc, [key]: false
     }), {} as UIContextType['modals']);
     setModals(closed);
+    setActiveData(prev => ({ ...prev, asset: null }));
   };
 
   const setTab = (role: 'client' | 'tech' | 'admin' | 'driver', tab: string) => {
@@ -125,7 +140,7 @@ export const UIProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   };
 
   return (
-    <UIContext.Provider value={{ modals, activeData, openModal, closeModal, closeAllModals, tabs, setTab }}>
+    <UIContext.Provider value={{ modals, activeData, openModal, closeModal, closeAllModals, tabs, setTab, focusedAssetId, setFocusedAssetId }}>
       {children}
     </UIContext.Provider>
   );

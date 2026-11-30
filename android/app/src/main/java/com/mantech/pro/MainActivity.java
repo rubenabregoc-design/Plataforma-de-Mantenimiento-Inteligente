@@ -1,5 +1,10 @@
 package com.mantech.pro;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -20,6 +25,24 @@ public class MainActivity extends BridgeActivity {
             FirebaseApp.initializeApp(this);
         } catch (Exception e) {
             e.printStackTrace();
+        }
+
+        // Crear canal prioritario de alertas FCM/Locales desde el arranque nativo (Android 8+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                "mantech_alerts",
+                "Alertas Operativas MantechPro",
+                NotificationManager.IMPORTANCE_HIGH
+            );
+            channel.setDescription("Notificaciones de mantenimientos programados, citas, órdenes y emergencias");
+            channel.enableVibration(true);
+            channel.enableLights(true);
+            channel.setLightColor(Color.parseColor("#5d3cfe"));
+            channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) {
+                manager.createNotificationChannel(channel);
+            }
         }
 
         // Portada de bienvenida a pantalla completa (Full-Screen Welcome Cover)

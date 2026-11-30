@@ -217,6 +217,10 @@ app.post("/api/payments/verify-order", async (req, res) => {
         status: 'active',
         startDate: new Date().toISOString(),
         nextBillingDate: nextBilling.toISOString(),
+        pendingPlanId: null,
+        graceEndsAt: null,
+        previousPlanId: null,
+        downgradedAt: null,
         orderId,
         provider: provider || 'unknown',
         verifiedAt: new Date().toISOString()
@@ -224,7 +228,7 @@ app.post("/api/payments/verify-order", async (req, res) => {
 
       await userRef.set({
         subscription: newSub,
-        plan: planId
+        plan: String(planId).replace('plan-', '')
       }, { merge: true });
 
       if (userData?.role === 'tech') {
@@ -745,17 +749,31 @@ app.post("/api/diagnose", async (req, res) => {
   });
 });
 
-// Enviar Notificación Push (Celulares & FCM)
+// Enviar Notificación Push (Celulares & FCM - Multi-dispositivo)
 app.post("/api/push-notification", authenticateToken, async (req, res) => {
   const { title, body, token, userId, data } = req.body;
+  const collectTokensFromUser = (u: any): string[] => {
+    if (!u || typeof u !== 'object') return [];
+    const set = new Set<string>();
+    if (Array.isArray(u.pushTokens)) {
+      u.pushTokens.forEach((t: any) => {
+        if (typeof t === 'string' && t.trim().length > 20) set.add(t.trim());
+      });
+    }
+    ['androidPushToken', 'iosPushToken', 'webPushToken', 'pushToken'].forEach((k) => {
+      if (typeof u[k] === 'string' && u[k].trim().length > 20) set.add(u[k].trim());
+    });
+    return Array.from(set);
+  };
+
   try {
-    const tokensToSend: string[] = [];
+    const tokenSet = new Set<string>();
     if (token && token !== 'ADMIN_TOKEN_MASTER') {
-      tokensToSend.push(token);
+      tokenSet.add(token);
     } else if (userId) {
       const userDoc = await db.collection("users").doc(userId).get();
-      if (userDoc.exists && userDoc.data()?.pushToken) {
-        tokensToSend.push(userDoc.data()!.pushToken);
+      if (userDoc.exists) {
+        collectTokensFromUser(userDoc.data()).forEach(t => tokenSet.add(t));
       }
     } else {
       // Si el token es ADMIN_TOKEN_MASTER o no se especifica, buscar usuarios administradores
@@ -763,21 +781,20 @@ app.post("/api/push-notification", authenticateToken, async (req, res) => {
         .where("role", "==", "admin")
         .get();
       adminSnaps.forEach(doc => {
-        const d = doc.data();
-        if (d.pushToken) tokensToSend.push(d.pushToken);
+        collectTokensFromUser(doc.data()).forEach(t => tokenSet.add(t));
       });
 
-      if (tokensToSend.length === 0) {
+      if (tokenSet.size === 0) {
         const adminEmailSnap = await db.collection("users")
           .where("email", "==", "admin@mantech.com")
           .get();
         adminEmailSnap.forEach(doc => {
-          const d = doc.data();
-          if (d.pushToken) tokensToSend.push(d.pushToken);
+          collectTokensFromUser(doc.data()).forEach(t => tokenSet.add(t));
         });
       }
     }
 
+    const tokensToSend = Array.from(tokenSet);
     if (tokensToSend.length === 0) {
       console.log("ℹ️ [PUSH] No se encontraron tokens activos para enviar.");
       return res.status(200).json({ success: true, message: "No active push tokens found" });
@@ -790,24 +807,30 @@ app.post("/api/push-notification", authenticateToken, async (req, res) => {
       }
     }
 
-    const sendPromises = tokensToSend.map(t =>
-      admin.messaging().send({
-        notification: { title: title || 'Alerta MantechPro', body: body || '' },
-        data: stringData,
-        android: {
-          priority: 'high',
-          notification: {
-            channelId: 'mantech_alerts',
-            sound: 'default'
-          }
-        },
-        token: t
-      })
-    );
+    const response = await admin.messaging().sendEachForMulticast({
+      tokens: tokensToSend,
+      notification: { title: title || 'Alerta MantechPro', body: body || '' },
+      data: stringData,
+      android: {
+        priority: 'high',
+        notification: {
+          channelId: 'mantech_alerts',
+          sound: 'default',
+          icon: 'ic_stat_mantech',
+          color: '#5d3cfe',
+          defaultVibrateTimings: true,
+          visibility: 'public',
+          priority: 'max'
+        }
+      },
+      apns: {
+        headers: { 'apns-priority': '10' },
+        payload: { aps: { sound: 'default', badge: 1 } }
+      }
+    });
 
-    await Promise.allSettled(sendPromises);
-    console.log(`📲 [PUSH] Notificación enviada a ${tokensToSend.length} dispositivo(s).`);
-    res.json({ success: true, count: tokensToSend.length });
+    console.log(`📲 [PUSH] Notificación enviada: ${response.successCount}/${tokensToSend.length} dispositivo(s).`);
+    res.json({ success: true, count: response.successCount, total: tokensToSend.length });
   } catch (error: any) {
     console.error("❌ [PUSH ERROR]:", error.message);
     res.status(500).json({ error: error.message });

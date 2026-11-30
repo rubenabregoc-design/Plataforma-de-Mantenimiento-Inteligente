@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import {
   Bell,
+  BellRing,
   X,
   Clock,
   Trash2,
@@ -9,8 +10,11 @@ import {
   CheckCheck
 } from 'lucide-react';
 import { db } from '../firebase';
-import { collection, query, where, orderBy, onSnapshot, doc, updateDoc, deleteDoc, writeBatch } from 'firebase/firestore';
+import { collection, query, where, orderBy, onSnapshot, doc, updateDoc, deleteDoc, writeBatch, addDoc, serverTimestamp } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
+import { useData } from '../context/DataContext';
+import { registerPushToken, dispatchNotificationNavigation } from '../services/pushNotifications';
+import { toast } from 'react-hot-toast';
 
 interface Notification {
   id: string;
@@ -19,6 +23,13 @@ interface Notification {
   type: 'maintenance' | 'system' | 'billing';
   createdAt: any;
   read: boolean;
+  metadata?: {
+    assetId?: string;
+    requestId?: string;
+    agendaId?: string;
+    type?: string;
+    dueDate?: string;
+  };
 }
 
 interface NotificationCenterProps {
@@ -28,8 +39,39 @@ interface NotificationCenterProps {
 
 export default function NotificationCenter({ userId, onClose }: NotificationCenterProps) {
   const { user } = useAuth();
+  const { assets } = useData();
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true);
+  const [testingPush, setTestingPush] = useState(false);
+
+  const handleTestFirebasePush = async () => {
+    if (!userId || testingPush) return;
+    setTestingPush(true);
+    try {
+      await registerPushToken(userId).catch(() => {});
+      const firstAsset = assets[0];
+      await addDoc(collection(db, "notifications"), {
+        userId,
+        title: firstAsset ? `🔔 Prueba Push: ${firstAsset.name}` : "🔔 Prueba Push Firebase MantechPro",
+        body: firstAsset
+          ? `Toca esta notificación para abrir la app e ir directamente a ${firstAsset.name}.`
+          : "Si ves este aviso en tu barra de notificaciones, tu celular está listo para recibir alertas de mantenimientos programados.",
+        type: firstAsset ? 'maintenance' : 'system',
+        metadata: {
+          test: 'true',
+          ...(firstAsset ? { assetId: firstAsset.id } : {})
+        },
+        createdAt: serverTimestamp(),
+        read: false
+      });
+      toast.success("Alerta de prueba enviada vía Firebase.", { id: 'test-push-toast' });
+    } catch (err) {
+      console.error("Error enviando prueba push:", err);
+      toast.error("No se pudo enviar la prueba push.", { id: 'test-push-toast' });
+    } finally {
+      setTestingPush(false);
+    }
+  };
 
   useEffect(() => {
     if (!userId) {
@@ -37,42 +79,77 @@ export default function NotificationCenter({ userId, onClose }: NotificationCent
       return;
     }
 
-    const targetUserIds = Array.from(new Set([userId, user?.email].filter(Boolean) as string[]));
+    const isAdminUser = user?.email === 'admin@mantech.com';
+    let byUidDocs: Notification[] = [];
+    let byAdminEmailDocs: Notification[] = [];
 
-    const q = query(
+    const toMillis = (ts: any): number => {
+      if (!ts) return 0;
+      if (typeof ts.toMillis === 'function') return ts.toMillis();
+      if (typeof ts.toDate === 'function') return ts.toDate().getTime();
+      const parsed = new Date(ts).getTime();
+      return Number.isNaN(parsed) ? 0 : parsed;
+    };
+
+    const mergeAndSet = () => {
+      const mergedMap = new Map<string, Notification>();
+      for (const n of [...byUidDocs, ...byAdminEmailDocs]) {
+        mergedMap.set(n.id, n);
+      }
+      const merged = Array.from(mergedMap.values()).sort(
+        (a, b) => toMillis(b.createdAt) - toMillis(a.createdAt)
+      );
+      setNotifications(merged);
+      setLoading(false);
+    };
+
+    // Consulta exacta por UID (100% compatible con Firestore Security Rules sin usar 'in')
+    const qByUid = query(
       collection(db, "notifications"),
-      where("userId", "in", targetUserIds),
+      where("userId", "==", userId),
       orderBy("createdAt", "desc")
     );
 
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const docs = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Notification));
-        setNotifications(docs);
-        setLoading(false);
-      },
-      (err) => {
-        console.warn("NotificationCenter snapshot error, falling back to simple query:", err);
-        // Fallback si la consulta 'in' o el índice aún no están listos
-        const fallbackQ = query(
-          collection(db, "notifications"),
-          where("userId", "==", userId),
-          orderBy("createdAt", "desc")
-        );
-        const subFallback = onSnapshot(fallbackQ, (snapshot) => {
-          const docs = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Notification));
-          setNotifications(docs);
+    const unsubs: Array<() => void> = [];
+
+    unsubs.push(
+      onSnapshot(
+        qByUid,
+        (snapshot) => {
+          byUidDocs = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Notification));
+          mergeAndSet();
+        },
+        (err) => {
+          console.error("NotificationCenter snapshot error:", err);
           setLoading(false);
-        }, (fallbackErr) => {
-          console.error("NotificationCenter fallback snapshot error:", fallbackErr);
-          setLoading(false);
-        });
-        return () => subFallback();
-      }
+        }
+      )
     );
 
-    return () => unsubscribe();
+    // Solo para cuenta admin, escuchar también notificaciones dirigidas al alias 'admin@mantech.com'
+    if (isAdminUser && userId !== 'admin@mantech.com') {
+      const qByAdminEmail = query(
+        collection(db, "notifications"),
+        where("userId", "==", "admin@mantech.com"),
+        orderBy("createdAt", "desc")
+      );
+      unsubs.push(
+        onSnapshot(
+          qByAdminEmail,
+          (snapshot) => {
+            byAdminEmailDocs = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Notification));
+            mergeAndSet();
+          },
+          () => {
+            // Ignorar si la sesión admin no tiene permisos de email verificado
+          }
+        )
+      );
+    }
+
+    return () => {
+      unsubs.forEach(fn => fn());
+    };
   }, [userId, user?.email]);
 
   const markAsRead = async (id: string) => {
@@ -179,7 +256,20 @@ export default function NotificationCenter({ userId, onClose }: NotificationCent
                 layout
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
-                onClick={() => !n.read && markAsRead(n.id)}
+                onClick={() => {
+                  if (!n.read) markAsRead(n.id);
+                  if (n.metadata?.assetId || n.metadata?.requestId || n.metadata?.agendaId) {
+                    dispatchNotificationNavigation({
+                      assetId: n.metadata?.assetId,
+                      requestId: n.metadata?.requestId,
+                      agendaId: n.metadata?.agendaId,
+                      type: n.metadata?.type || n.type,
+                      title: n.title,
+                      body: n.body
+                    });
+                    onClose();
+                  }
+                }}
                 className={`p-4 rounded-2xl border transition-all cursor-pointer ${
                   n.read
                     ? 'bg-white/[0.02] border-white/5 opacity-60 hover:opacity-100'
@@ -207,6 +297,11 @@ export default function NotificationCenter({ userId, onClose }: NotificationCent
                         <Clock className="w-3 h-3" />
                         {n.createdAt?.toDate ? n.createdAt.toDate().toLocaleString() : new Date().toLocaleString()}
                       </div>
+                      {n.metadata?.assetId && (
+                        <span className="text-[9px] font-black text-[#52ffac] uppercase tracking-wider">
+                          Ver equipo →
+                        </span>
+                      )}
                       <button
                         onClick={(e) => deleteNotification(e, n.id)}
                         className="ml-auto p-1 text-white/20 hover:text-rose-500 transition-colors rounded"
@@ -229,7 +324,15 @@ export default function NotificationCenter({ userId, onClose }: NotificationCent
         )}
       </div>
 
-      <div className="p-4 bg-white/[0.02] border-t border-white/5">
+      <div className="p-4 bg-white/[0.02] border-t border-white/5 space-y-2.5">
+        <button
+          onClick={handleTestFirebasePush}
+          disabled={testingPush}
+          className="w-full py-2.5 px-4 rounded-xl bg-[#5d3cfe]/15 hover:bg-[#5d3cfe] border border-[#5d3cfe]/40 text-white text-[10px] font-black uppercase tracking-widest transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+        >
+          <BellRing className="w-3.5 h-3.5" />
+          {testingPush ? 'Enviando señal Firebase...' : 'Probar notificación en mi celular'}
+        </button>
         <p className="text-[9px] text-center text-white/20 uppercase font-bold tracking-widest">
           Sistema Operativo MantechPro Industries
         </p>

@@ -6,7 +6,9 @@ import { useAuth } from "../context/AuthContext";
 import { useData } from "../context/DataContext";
 import { Asset, TechProfile, JobRequest, InventoryItem } from "../types";
 import api from '../services/api';
+import { Capacitor } from '@capacitor/core';
 import { LocalNotifications } from '@capacitor/local-notifications';
+import { ensureAndroidAlertChannel, MANTECH_ALERT_CHANNEL_ID, registerPushToken } from '../services/pushNotifications';
 import { encryptTransaction } from '../utils/cryptoVault';
 
 export function useBusinessLogic() {
@@ -68,21 +70,46 @@ export function useBusinessLogic() {
 
   const handleSendTestPush = async () => {
     try {
-      await LocalNotifications.requestPermissions();
-      await LocalNotifications.schedule({
-        notifications: [
-          {
-            title: "📡 PRUEBA DE ENLACE EXITOSA",
-            body: "Este es el canal de notificaciones industriales de MantechPro Master V4 operando correctamente.",
-            id: 999,
-            schedule: { at: new Date(Date.now() + 2000) }
-          }
-        ]
-      });
-      toast.success("Señal de prueba enviada. Verifique su celular en 2 segundos.");
+      if (user?.uid) {
+        // Re-asegurar que este dispositivo esté registrado en Firebase FCM
+        await registerPushToken(user.uid).catch(() => {});
+
+        // 1. Prueba REAL vía Firebase Cloud Messaging (dispara Cloud Function onNotificationCreated -> todos tus celulares)
+        await addDoc(collection(db, "notifications"), {
+          userId: user.uid,
+          title: "📡 Prueba Push Firebase MantechPro",
+          body: "Conexión Firebase FCM activa. Tus alertas de mantenimientos programados llegarán a cualquier celular vinculado.",
+          type: 'system',
+          metadata: { test: 'true' },
+          createdAt: serverTimestamp(),
+          read: false
+        });
+      }
+
+      // 2. Además, en Android/iOS nativo disparar confirmación inmediata en el canal prioritario
+      if (Capacitor.isNativePlatform()) {
+        await ensureAndroidAlertChannel();
+        const perm = await LocalNotifications.checkPermissions();
+        if (perm.display === 'granted') {
+          await LocalNotifications.schedule({
+            notifications: [
+              {
+                title: "📡 PRUEBA DE ENLACE EXITOSA",
+                body: "Canal prioritario MantechPro activo en este celular.",
+                id: 999,
+                channelId: MANTECH_ALERT_CHANNEL_ID,
+                smallIcon: 'ic_stat_mantech',
+                iconColor: '#5d3cfe'
+              }
+            ]
+          });
+        }
+      }
+
+      toast.success("Prueba Firebase FCM enviada. Revisa la barra de notificaciones de tu celular.");
     } catch (e) {
       console.error(e);
-      toast.error("Fallo en la ráfaga de prueba.");
+      toast.error("Fallo al enviar la notificación de prueba.");
     }
   };
 
@@ -91,16 +118,70 @@ export function useBusinessLogic() {
     const asset = assets.find(a => a.id === assetId);
     if (!asset) return;
     try {
-      const docRef = await addDoc(collection(db, "requests"), {
-        clientId: user.uid, clientName: loggedInName, assetId, assetName: asset.name,
-        techId: 'open_market', techName: 'Subasta Abierta',
-        description, status: 'open_bidding', createdAt: serverTimestamp(),
-        isPublic: true, bids: []
+      await addDoc(collection(db, "requests"), {
+        clientId: user.uid,
+        clientName: loggedInName,
+        assetId,
+        assetName: asset.name,
+        assetCategory: asset.category || 'GENERAL',
+        techId: 'open_market',
+        techName: 'Subasta Abierta',
+        description,
+        status: 'open_bidding',
+        createdAt: serverTimestamp(),
+        isPublic: true,
+        bids: []
       });
 
-      // Notificar a técnicos relevantes de la categoría (esto lo haría idealmente una Cloud Function)
       toast.success("¡Requerimiento publicado en la Subasta Abierta!");
     } catch (err) { console.error(err); }
+  };
+
+  const handleSubmitBid = async (requestId: string, price: number, notes: string) => {
+    if (!user) return;
+    const tech = technicians.find(t => t.userId === user.uid);
+    if (!tech) {
+      toast.error("Perfil de especialista no encontrado.");
+      return;
+    }
+    const req = requests.find(r => r.id === requestId);
+    if (!req) return;
+
+    const matchedAsset = assets.find(a => a.id === req.assetId);
+    const isPHContract =
+      (req as any).assetCategory === 'PH' ||
+      matchedAsset?.category === 'PH' ||
+      /\bph\b|propiedad horizontal|edificio|torre/i.test(`${req.assetName || ''} ${req.description || ''}`);
+
+    if (isPHContract && tech.plan !== 'enterprise') {
+      toast.error("Los Contratos PH requieren plan Partner Élite para enviar ofertas.");
+      return;
+    }
+
+    if (!Number.isFinite(price) || price <= 0) {
+      toast.error("Ingresa un monto válido para tu propuesta.");
+      return;
+    }
+
+    try {
+      await updateDoc(doc(db, "requests", requestId), {
+        bids: arrayUnion({
+          id: `bid-${Date.now()}`,
+          techId: tech.id,
+          techUserId: user.uid,
+          techName: tech.name || loggedInName,
+          techRating: Number(tech.rating || 5),
+          isVerified: Boolean(tech.isVerified),
+          price: Number(price),
+          notes: notes.trim() || 'Propuesta profesional MantechPro',
+          createdAt: new Date().toISOString()
+        })
+      });
+      toast.success("¡Oferta enviada al cliente exitosamente!");
+    } catch (err) {
+      console.error("Error enviando oferta:", err);
+      toast.error("No se pudo enviar la oferta. Verifica tu conexión o permisos.");
+    }
   };
 
   const handleAcceptQuote = async (requestId: string, method: string, referenceNumber?: string) => {
@@ -207,7 +288,6 @@ export function useBusinessLogic() {
         clientSignature: signature,
         rating: ratingVal,
         comment: ratingComment,
-        escrowStatus: 'released',
         warrantyDays: 30,
         warrantyExpiresAt: warrantyExpires
       });
@@ -221,39 +301,29 @@ export function useBusinessLogic() {
           const currentReviews = Number(tech.reviewCount || 0);
           const finalR = Math.max(1, ratingVal - ((req.rescheduleCount || 0) * 0.2));
           const nRating = ((currentRating * currentReviews) + finalR) / (currentReviews + 1);
-          const earnings = Number(req.technicianEarnings || 0);
-          const currentBalance = Number(tech.wallet?.balance || 0);
-          const newBalance = currentBalance + earnings;
+          const commissionRate = getTechCommissionRate(tech.id);
+          const basePrice = Number(req.price || 0);
+          const earnings = Number(req.technicianEarnings || Math.max(0, basePrice * (1 - commissionRate)));
 
-          const newTransaction = {
-            id: `TX-${Date.now().toString().substring(7)}`,
-            amount: earnings,
-            type: 'credit',
-            description: `Servicio: ${req.assetName}`,
-            timestamp: new Date().toISOString(),
-            status: 'completed'
-          };
-
-          const updatedTransactions = [newTransaction, ...(tech.wallet?.transactions || [])].map(encryptTransaction);
-
-          // Lógica de Fidelidad: 1 punto por cada $10 facturados
-          const pointsEarned = Math.floor(earnings / 10);
+          // Lógica de Fidelidad por plan del técnico:
+          // Standard (basic): no acumula puntos | Pro: 1.5x | Partner Élite (enterprise): 2.0x
+          const loyaltyMultiplier = tech.plan === 'enterprise' ? 2.0 : (tech.plan === 'pro' ? 1.5 : 0);
+          const pointsEarned = Math.floor((earnings / 10) * loyaltyMultiplier);
           const newPoints = (tech.loyaltyPoints || 0) + pointsEarned;
 
+          // La acreditación real en billetera y liberación de Escrow las ejecuta de forma atómica la Cloud Function onJobCompleted (evita doble abono)
           await updateDoc(doc(db, "technicians", tech.id), {
             completedJobs: (tech.completedJobs || 0) + 1,
             reviewCount: currentReviews + 1,
             rating: Number(nRating.toFixed(1)),
-            'wallet.balance': newBalance,
-            'wallet.transactions': updatedTransactions,
             loyaltyPoints: newPoints
           });
 
           if (req.techUserId) {
             await addDoc(collection(db, "notifications"), {
               userId: req.techUserId,
-              title: `⭐ Nueva Calificación (${ratingVal}/5) y Pago Liberado`,
-              body: `El cliente firmó conformidad para ${req.assetName}. Se acreditaron B/. ${earnings.toFixed(2)} a tu billetera y comenzó el periodo de garantía de 30 días.`,
+              title: `⭐ Nueva Calificación (${ratingVal}/5)`,
+              body: `El cliente firmó conformidad para ${req.assetName} y activó la garantía de 30 días. Los fondos de tu servicio se están acreditando a tu billetera.`,
               type: 'system',
               createdAt: serverTimestamp(),
               read: false
@@ -462,17 +532,28 @@ export function useBusinessLogic() {
         status: 'active',
         startDate: new Date().toISOString(),
         nextBillingDate: nextBilling.toISOString(),
-        pendingPlanId: null // Limpiamos el pendiente
+        pendingPlanId: null,
+        graceEndsAt: null,
+        previousPlanId: null,
+        downgradedAt: null
       };
 
-      await updateDoc(userRef, { subscription: newSub });
+      const shortPlan = finalPlanId.replace('plan-', '');
+      await updateDoc(userRef, { subscription: newSub, plan: shortPlan });
 
       if (data?.role === 'tech') {
         const techId = data.techId || `tech-${userId}`;
-        await updateDoc(doc(db, "technicians", techId), { plan: finalPlanId.split('-')[1] });
+        await updateDoc(doc(db, "technicians", techId), { plan: shortPlan }).catch(() => {});
       }
       toast.success("Suscripción aprobada y beneficios liberados.");
     } catch (err) { console.error(err); }
+  };
+
+  const getTechCommissionRate = (techId?: string | null) => {
+    const tech = techId ? technicians.find(t => t.id === techId) : undefined;
+    if (tech?.plan === 'enterprise') return 0.10;
+    if (tech?.plan === 'pro') return 0.15;
+    return 0.20;
   };
 
   const handleSaveMaterial = async (requestId: string, name: string, price: number, quantity: number, category: string) => {
@@ -493,7 +574,7 @@ export function useBusinessLogic() {
       if (isAutoApproved) {
         // Ejecutar suma automática para emergencias
         const newTotal = (req!.price || 0) + extraCost;
-        const commission = newTotal * 0.15;
+        const commission = newTotal * getTechCommissionRate(req?.techId);
         await updateDoc(doc(db, "requests", requestId), {
           price: newTotal,
           commission,
@@ -536,7 +617,7 @@ export function useBusinessLogic() {
         // Lógica de Crédito: El total nuevo se actualiza.
         // El abono de visita se marca como acreditado para el desglose final.
         const newTotal = (req.price || 0) + (req.unforeseenProposal.extraCost || 0);
-        const commission = newTotal * 0.15;
+        const commission = newTotal * getTechCommissionRate(req.techId);
 
         await updateDoc(doc(db, "requests", requestId), {
           price: newTotal,
@@ -861,13 +942,17 @@ export function useBusinessLogic() {
 
   const handleAcceptBid = async (requestId: string, bid: any) => {
     try {
-      const commission = bid.price * 0.15;
+      const commission = bid.price * getTechCommissionRate(bid.techId);
+      const matchedTech = technicians.find(t => t.id === bid.techId);
+      const resolvedTechUserId = bid.techUserId || matchedTech?.userId || null;
       await updateDoc(doc(db, "requests", requestId), {
         techId: bid.techId,
+        ...(resolvedTechUserId ? { techUserId: resolvedTechUserId } : {}),
         techName: bid.techName,
         price: bid.price,
         commission,
         technicianEarnings: bid.price - commission,
+        isPublic: false,
         status: 'quoted',
         acceptedBidAt: serverTimestamp()
       });
@@ -973,7 +1058,7 @@ export function useBusinessLogic() {
         const newTotal = req.priceAdjustment.newPrice;
         const alreadyPaid = req.amountPaid || 0;
         const delta = newTotal - alreadyPaid;
-        const commission = newTotal * 0.15;
+        const commission = newTotal * getTechCommissionRate(req.techId);
 
         await updateDoc(doc(db, "requests", requestId), {
           price: newTotal,
@@ -1046,6 +1131,7 @@ export function useBusinessLogic() {
   return {
     notifyAdmin,
     handlePostOpenMarket,
+    handleSubmitBid,
     handleAcceptQuote,
     handleCompleteJob,
     handleClaimWarranty,

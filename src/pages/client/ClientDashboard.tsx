@@ -22,6 +22,7 @@ import TechnicianRadar from '../../components/TechnicianRadar';
 import MarketingBanner from '../../components/MarketingBanner';
 import EnterpriseTeamManager from '../../components/EnterpriseTeamManager';
 import * as XLSX from 'xlsx';
+import { downloadWorkbookAsExcel } from '../../utils/pdfExport';
 import { useTranslation } from 'react-i18next';
 import { PayPalButtons } from "@paypal/react-paypal-js";
 import { doc, setDoc, deleteDoc, updateDoc, collection, addDoc, serverTimestamp, query, where, onSnapshot, orderBy } from 'firebase/firestore';
@@ -34,9 +35,9 @@ import { useBusinessLogic } from '../../hooks/useBusinessLogic';
 
 export default function ClientDashboard() {
   const { t, i18n } = useTranslation();
-  const { userData, subscription, user, loggedInName, logout, daysUntilExpiration } = useAuth();
+  const { userData, subscription, user, loggedInName, logout, daysUntilExpiration, graceDaysRemaining } = useAuth();
   const { assets, requests, reminders, inventory, technicians, isDataLoading } = useData();
-  const { tabs, setTab, openModal } = useUI();
+  const { tabs, setTab, openModal, focusedAssetId, setFocusedAssetId } = useUI();
   const business = useBusinessLogic();
 
   const clientTab = tabs.client;
@@ -53,6 +54,38 @@ export default function ClientDashboard() {
   const [requiredVerificationLevel, setRequiredVerificationLevel] = useState<number>(1);
   const [isHomeSOSOpen, setIsHomeSOSOpen] = useState(false);
   const [minRatingFilter, setMinRatingFilter] = useState<number>(0);
+
+  // Enfocar y desplazar al equipo cuando el usuario abre la app desde una notificación
+  React.useEffect(() => {
+    if (!focusedAssetId || clientTab !== 'dashboard') return;
+    const assetIdx = assets.findIndex(a => a.id === focusedAssetId);
+    if (assetIdx === -1) return;
+
+    if (assetSearchQuery) setAssetSearchQuery('');
+    const targetPage = Math.floor(assetIdx / assetPageSize) + 1;
+    if (assetCurrentPage !== targetPage) setAssetCurrentPage(targetPage);
+
+    let attempts = 0;
+    const scrollInterval = window.setInterval(() => {
+      attempts++;
+      const el = document.getElementById(`asset-card-${focusedAssetId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        window.clearInterval(scrollInterval);
+      } else if (attempts >= 15) {
+        window.clearInterval(scrollInterval);
+      }
+    }, 120);
+
+    const clearHighlightTimer = window.setTimeout(() => {
+      setFocusedAssetId(null);
+    }, 10000);
+
+    return () => {
+      window.clearInterval(scrollInterval);
+      window.clearTimeout(clearHighlightTimer);
+    };
+  }, [focusedAssetId, clientTab, assets, assetPageSize]);
 
   // Función para normalizar texto (quitar acentos) para comparaciones precisas
   const normalizeText = (text: string) =>
@@ -103,6 +136,12 @@ export default function ClientDashboard() {
     const matchesLevel = (t.verificationLevel || 1) >= requiredVerificationLevel;
     const matchesRating = (t.rating || 0) >= minRatingFilter;
     return matchesCategory && matchesSearch && matchesLevel && matchesRating;
+  }).sort((a, b) => {
+    // Prioridad Marketplace según plan del técnico: Partner Élite (TOP 1) > Técnico Pro (Destacado) > Standard
+    const rank = (p?: string) => (p === 'enterprise' ? 3 : p === 'pro' ? 2 : 1);
+    const planDiff = rank(b.plan) - rank(a.plan);
+    if (planDiff !== 0) return planDiff;
+    return (b.rating || 0) - (a.rating || 0);
   });
 
   const handleFindExpertForAsset = (asset: Asset) => {
@@ -160,7 +199,7 @@ export default function ClientDashboard() {
              setMarketFilter('tecnico_ac');
              setTab('client', 'marketplace');
           } else if (intent.id === 'fleet_diag') {
-             setTab('client', 'logistics');
+             setTab('client', 'fleet');
           } else if (intent.cat === 'plomero') {
              setMarketFilter('plomero');
              setTab('client', 'marketplace');
@@ -175,7 +214,7 @@ export default function ClientDashboard() {
 
         // 3. Manejo de Bóveda de Garantías
         if (intent.type === 'warranty_vault') {
-          setTab('client', 'warranty_vault');
+          setTab('client', 'warranties');
         }
 
       } catch (e) {
@@ -202,7 +241,7 @@ export default function ClientDashboard() {
 
   const planLimits = {
     maxAssets: subscription.planId === 'plan-enterprise' ? 9999 : (subscription.planId === 'plan-pro' ? 25 : (subscription.planId === 'plan-basic' ? 10 : 5)),
-    fleet: subscription.planId === 'plan-enterprise' ? 'full' : (subscription.planId === 'plan-pro' ? 'lite' : 'none'),
+    fleet: subscription.planId === 'plan-enterprise' ? 'full' : (subscription.planId === 'plan-pro' || subscription.planId === 'plan-basic' ? 'lite' : 'none'),
     diag: subscription.planId === 'plan-enterprise' ? 'auto' : (subscription.planId === 'plan-pro' ? 'assisted' : 'manual'),
   };
 
@@ -217,6 +256,8 @@ export default function ClientDashboard() {
 
   const subRole: 'fleet_coordinator' | 'building_coordinator' | null =
     overrideSubRole !== undefined ? overrideSubRole : (userData?.subRole || null);
+
+  const canUseFuelAudit = subscription.planId === 'plan-pro' || subscription.planId === 'plan-enterprise' || (subRole === 'fleet_coordinator' && Boolean(userData?.companyId));
 
   const handleSwitchSubRole = async (newSubRole: 'fleet_coordinator' | 'building_coordinator' | null) => {
     setOverrideSubRole(newSubRole);
@@ -291,23 +332,71 @@ export default function ClientDashboard() {
         </div>
       )}
 
-      {/* Alerta de Facturación Próxima */}
-      {daysUntilExpiration !== null && daysUntilExpiration <= 3 && daysUntilExpiration >= 0 && subscription.planId !== 'plan-free' && (
-        <div className="bg-rose-500/10 border border-rose-500/30 p-5 rounded-[2rem] flex items-center justify-between gap-6 shadow-2xl animate-pulse">
+      {/* Banner Período de Gracia (3 días antes de degradar a Gratis) */}
+      {subscription.status === 'grace_period' && subscription.planId !== 'plan-free' && (
+        <div className="bg-rose-600/15 border border-rose-500/40 p-5 rounded-[2rem] flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xl">
            <div className="flex items-center gap-4">
-              <div className="w-12 h-12 bg-rose-600 rounded-2xl flex items-center justify-center text-white shadow-lg shadow-rose-600/20">
-                 <ShieldAlert className="w-6 h-6" />
+              <div className="w-12 h-12 bg-rose-600 rounded-2xl flex items-center justify-center text-white shadow-lg shadow-rose-600/30 shrink-0">
+                 <ShieldAlert className="w-6 h-6 animate-pulse" />
               </div>
               <div>
-                 <h4 className="text-sm font-black text-white uppercase tracking-tight">Acceso Premium por Expirar</h4>
-                 <p className="text-[9px] text-rose-500 font-black uppercase tracking-widest mt-1">
-                    Su suscripción vence en <span className="text-white underline">{daysUntilExpiration === 0 ? 'menos de 24 horas' : `${daysUntilExpiration} días`}</span>. Evite la suspensión de beneficios.
+                 <h4 className="text-sm font-black text-white uppercase tracking-tight">
+                   Período de Gracia Activo — {graceDaysRemaining ?? 1} {(graceDaysRemaining ?? 1) === 1 ? 'día restante' : 'días restantes'}
+                 </h4>
+                 <p className="text-[10px] text-rose-300 font-bold uppercase tracking-wider mt-1">
+                    Tu mensualidad venció. Si no renuevas antes del cierre de los 3 días de gracia, tu cuenta pasará automáticamente a Plan Gratis (máx. 5 activos).
                  </p>
               </div>
            </div>
            <button
              onClick={() => setTab('client', 'subscriptions')}
-             className="px-6 py-3 bg-rose-600 text-white rounded-xl text-[9px] font-black uppercase tracking-widest hover:brightness-110 transition-all shadow-lg"
+             className="px-6 py-3 bg-rose-600 text-white rounded-xl text-[9px] font-black uppercase tracking-widest hover:brightness-110 transition-all shadow-lg shrink-0"
+           >
+              Renovar Ahora ➔
+           </button>
+        </div>
+      )}
+
+      {/* Banner Cuenta Degradada a Plan Gratis */}
+      {subscription.status === 'expired' && subscription.planId === 'plan-free' && subscription.previousPlanId && (
+        <div className="bg-amber-500/10 border border-amber-500/30 p-5 rounded-[2rem] flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xl">
+           <div className="flex items-center gap-4">
+              <div className="w-12 h-12 bg-amber-500/20 border border-amber-500/30 rounded-2xl flex items-center justify-center text-amber-400 shrink-0">
+                 <Clock className="w-6 h-6" />
+              </div>
+              <div>
+                 <h4 className="text-sm font-black text-white uppercase tracking-tight">Cuenta Degradada a Plan Gratis</h4>
+                 <p className="text-[10px] text-amber-200/80 font-bold mt-1">
+                    Finalizaron los 3 días de gracia sin renovación. Tus equipos se mantienen guardados; reactiva tu plan para recuperar Flota, Combustible IA y Personal.
+                 </p>
+              </div>
+           </div>
+           <button
+             onClick={() => setTab('client', 'subscriptions')}
+             className="px-6 py-3 bg-[#5d3cfe] text-white rounded-xl text-[9px] font-black uppercase tracking-widest hover:brightness-110 transition-all shadow-lg shrink-0"
+           >
+              Reactivar Plan ➔
+           </button>
+        </div>
+      )}
+
+      {/* Alerta de Facturación Próxima */}
+      {subscription.status === 'active' && daysUntilExpiration !== null && daysUntilExpiration <= 3 && daysUntilExpiration >= 0 && subscription.planId !== 'plan-free' && (
+        <div className="bg-rose-500/10 border border-rose-500/30 p-5 rounded-[2rem] flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-2xl animate-pulse">
+           <div className="flex items-center gap-4">
+              <div className="w-12 h-12 bg-rose-600 rounded-2xl flex items-center justify-center text-white shadow-lg shadow-rose-600/20 shrink-0">
+                 <ShieldAlert className="w-6 h-6" />
+              </div>
+              <div>
+                 <h4 className="text-sm font-black text-white uppercase tracking-tight">Acceso Premium por Expirar</h4>
+                 <p className="text-[9px] text-rose-400 font-black uppercase tracking-widest mt-1">
+                    Su suscripción vence en <span className="text-white underline">{daysUntilExpiration === 0 ? 'menos de 24 horas' : `${daysUntilExpiration} días`}</span>. Evite entrar en período de gracia.
+                 </p>
+              </div>
+           </div>
+           <button
+             onClick={() => setTab('client', 'subscriptions')}
+             className="px-6 py-3 bg-rose-600 text-white rounded-xl text-[9px] font-black uppercase tracking-widest hover:brightness-110 transition-all shadow-lg shrink-0"
            >
               Renovar Ahora ➔
            </button>
@@ -411,6 +500,7 @@ export default function ClientDashboard() {
                       key={a.id}
                       asset={a}
                       requests={requests}
+                      isHighlighted={focusedAssetId === a.id}
                       isSelected={selectedDashboardIds.includes(a.id)}
                       onToggleSelect={(id) => {
                         setSelectedDashboardIds(prev =>
@@ -443,23 +533,15 @@ export default function ClientDashboard() {
                 )}
               </div>
 
-              {/* Fuel Audit solo se muestra si hay activos relevantes (Car, Moto, Generator) */}
+              {/* Fuel Audit (Profesional / Enterprise) + Botón de Pánico SOS */}
               {assets.some(a => ['car', 'moto', 'generator'].includes(a.type)) && (
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-                  <FuelAuditModule
-                    assets={assets.filter(a => ['car', 'moto', 'generator'].includes(a.type))}
-                    onSaveLog={business.handleAddFuelLog}
-                  />
-                  <HomeEmergencySOS
-                    isOpen={isHomeSOSOpen}
-                    onClose={() => setIsHomeSOSOpen(false)}
-                    assets={assets}
-                    technicians={technicians}
-                    onCallTech={(tech) => {
-                      business.handleRequestQuote(tech.id, assets[0]?.id || 'unknown', "EMERGENCIA SOS 24/7");
-                      setIsHomeSOSOpen(false);
-                    }}
-                  />
+                <div className={`grid grid-cols-1 ${canUseFuelAudit ? 'lg:grid-cols-2' : ''} gap-8`}>
+                  {canUseFuelAudit && (
+                    <FuelAuditModule
+                      assets={assets.filter(a => ['car', 'moto', 'generator'].includes(a.type))}
+                      onSaveLog={business.handleAddFuelLog}
+                    />
+                  )}
 
                   {/* Tarjeta de Disparo SOS */}
                   <div
@@ -490,7 +572,9 @@ export default function ClientDashboard() {
           assets={assets}
           reminders={reminders}
           onManageAsset={(a) => openModal('asset', { asset: a })}
+          onOpenEmergencySOS={() => setIsHomeSOSOpen(true)}
           mode={planLimits.fleet as any}
+          planId={subscription.planId}
           onBulkUpdate={async (assetIds: string[], update: Partial<Asset>) => {
             try {
               for (const id of assetIds) {
@@ -507,10 +591,18 @@ export default function ClientDashboard() {
           }}
           onBulkRegister={async (newAssets: any[]) => {
             try {
+              if (assets.length + newAssets.length > planLimits.maxAssets) {
+                const available = Math.max(0, planLimits.maxAssets - assets.length);
+                toast.error(`Tu plan permite máximo ${planLimits.maxAssets} activos (cupo disponible: ${available}). Actualiza a Enterprise para carga ilimitada.`);
+                setTab('client', 'subscriptions');
+                return;
+              }
+              const effectiveOwnerId = userData?.companyId || user?.uid;
               for (const assetData of newAssets) {
                 await addDoc(collection(db, "assets"), {
                   ...assetData,
-                  clientId: user?.uid,
+                  clientId: effectiveOwnerId,
+                  status: 'active',
                   createdAt: serverTimestamp()
                 });
               }
@@ -520,7 +612,10 @@ export default function ClientDashboard() {
               toast.error("Error al registrar unidades masivamente.");
             }
           }}
-          onStartGps={(id: string) => openModal('routeStart', { asset: assets.find(a => a.id === id) })}
+          onStartGps={(id: string) => {
+            const target = assets.find(a => a.id === id);
+            if (target) openModal('routeStart', { asset: target });
+          }}
           onTogglePause={() => {
             toast.success("Estado de ruta actualizado.");
           }}
@@ -1317,7 +1412,7 @@ export default function ClientDashboard() {
                                 <ShieldCheck className="w-4 h-4" /> Solicitar Retrabajo por Garantía (Notificar al Técnico)
                               </button>
                               <button
-                                onClick={() => openModal('serviceReport', { request: req })}
+                                onClick={() => openModal('report', { request: req })}
                                 className="px-6 py-4 bg-white/5 border border-white/10 text-white rounded-2xl text-[10px] font-black uppercase tracking-widest hover:bg-white/10 transition-all"
                               >
                                 Ver Acta / PDF
@@ -1520,6 +1615,8 @@ export default function ClientDashboard() {
       {clientTab === 'subscriptions' && (
         <SubscriptionModule
           subscription={subscription}
+          daysUntilExpiration={daysUntilExpiration}
+          graceDaysRemaining={graceDaysRemaining}
           onUpgrade={(planId) => {
             if (planId === 'plan-free') {
               business.handleApproveSubscription(user!.uid, planId);
@@ -1598,43 +1695,257 @@ export default function ClientDashboard() {
         </div>
       )}
 
-      {clientTab === 'audit' && (
-        <div className="space-y-10 animate-fade-in">
-           <header className="flex justify-between items-end">
+      {clientTab === 'audit' && (() => {
+        const nowMs = Date.now();
+        const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+        const fuelAssets = assets.filter(a => ['car', 'moto', 'generator'].includes(a.type));
+
+        const auditRows = assets.map(a => {
+          const dueIso = a.nextMaintenanceDate ? String(a.nextMaintenanceDate).slice(0, 10) : '';
+          const dueMs = dueIso ? new Date(`${dueIso}T23:59:59`).getTime() : NaN;
+          const hasUrgentRem = reminders.some(r => r.assetId === a.id && r.status === 'urgent');
+          const isOverdue = !Number.isNaN(dueMs) && dueMs < nowMs;
+          const isUpcoming = !Number.isNaN(dueMs) && !isOverdue && (dueMs - nowMs) <= sevenDaysMs;
+          const status: 'overdue' | 'upcoming' | 'ok' =
+            isOverdue ? 'overdue' : (isUpcoming || hasUrgentRem ? 'upcoming' : 'ok');
+
+          const logs = a.fuelLogs || [];
+          const fuelSpend = logs.reduce((s, l) => s + Number(l.price || 0), 0);
+          const anomalies = logs.filter(l => l.status === 'anomaly').length;
+          const maintSpend = Number(a.totalMaintenanceSpend || 0);
+
+          return {
+            asset: a,
+            dueIso,
+            status,
+            fuelLogsCount: logs.length,
+            anomalies,
+            fuelSpend,
+            maintSpend
+          };
+        });
+
+        const totalAudited = auditRows.length;
+        const okCount = auditRows.filter(r => r.status === 'ok').length;
+        const attentionCount = totalAudited - okCount;
+        const operativityPct = totalAudited > 0 ? Number(((okCount / totalAudited) * 100).toFixed(1)) : 100;
+        const totalFuelLogs = auditRows.reduce((s, r) => s + r.fuelLogsCount, 0);
+        const totalAnomalies = auditRows.reduce((s, r) => s + r.anomalies, 0);
+        const totalSpend = auditRows.reduce((s, r) => s + r.maintSpend + r.fuelSpend, 0);
+
+        const handleExportAuditExcel = (signedExecutive: boolean) => {
+          const dateTag = new Date().toISOString().split('T')[0];
+          const auditCode = `MP-AUD-${Date.now().toString(36).toUpperCase()}`;
+          const detailSheet = auditRows.map((r, idx) => ({
+            'No.': idx + 1,
+            'Activo / Equipo': r.asset.name,
+            'Placa / Serie': r.asset.licensePlate || r.asset.serialNumber || '---',
+            'Categoría': r.asset.category || 'GENERAL',
+            'Sede': r.asset.location || 'Principal',
+            'Último Mtto': r.asset.lastMaintenanceDate || '---',
+            'Próximo Mtto': r.dueIso || '---',
+            'Cargas Combustible': r.fuelLogsCount,
+            'Anomalías Combustible': r.anomalies,
+            'Inversión Total ($)': Number((r.maintSpend + r.fuelSpend).toFixed(2)),
+            'Estado Cumplimiento': r.status === 'overdue' ? 'VENCIDO' : r.status === 'upcoming' ? 'PRÓXIMO / URGENTE' : 'AL DÍA'
+          }));
+
+          const wb = XLSX.utils.book_new();
+          if (signedExecutive) {
+            const summarySheet = [
+              { 'Campo': 'Código de Auditoría Firmada', 'Valor': auditCode },
+              { 'Campo': 'Empresa / Titular', 'Valor': userData?.company || loggedInName || 'Cliente MantechPro' },
+              { 'Campo': 'Fecha de Emisión', 'Valor': new Date().toLocaleString('es-PA') },
+              { 'Campo': 'Plan Certificado', 'Valor': subscription.planId.replace('plan-', '').toUpperCase() },
+              { 'Campo': 'Total Equipos Auditados', 'Valor': totalAudited },
+              { 'Campo': 'Índice de Operatividad (%)', 'Valor': `${operativityPct}%` },
+              { 'Campo': 'Equipos Al Día', 'Valor': okCount },
+              { 'Campo': 'Equipos con Atención / Vencidos', 'Valor': attentionCount },
+              { 'Campo': 'Anomalías de Combustible', 'Valor': totalAnomalies },
+              { 'Campo': 'Inversión Acumulada ($)', 'Valor': Number(totalSpend.toFixed(2)) },
+              { 'Campo': 'Sello de Validación', 'Valor': 'CERTIFICADO DIGITAL MANTECHPRO PA' }
+            ];
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summarySheet), "Resumen_Firmado");
+          }
+          XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(detailSheet.length > 0 ? detailSheet : [{ 'Estado': 'Sin equipos registrados' }]), "Detalle_Cumplimiento");
+          downloadWorkbookAsExcel(wb, signedExecutive ? `Auditoria_Firmada_${dateTag}.xlsx` : `Reporte_Auditoria_${dateTag}.xlsx`);
+          toast.success(signedExecutive ? `Auditoría Mensual Firmada (${auditCode}) descargada.` : "Reporte de Auditoría Excel descargado.");
+        };
+
+        return (
+        <div className="space-y-8 animate-fade-in pb-16">
+           <header className="flex flex-col md:flex-row justify-between items-start md:items-end gap-4">
               <div>
-                 <h1 className="text-4xl font-black text-white uppercase tracking-tighter">Módulo de <span className="text-[#5d3cfe]">Auditoría</span></h1>
-                 <p className="text-[10px] text-[#474556] font-black uppercase tracking-[0.3em] mt-2">Cumplimiento Técnico e Industrial</p>
+                 <h1 className="text-3xl sm:text-4xl font-black text-white uppercase tracking-tighter">
+                   Auditoría y <span className="text-[#5d3cfe]">Combustible</span>
+                 </h1>
+                 <p className="text-[10px] text-[#8a879d] font-black uppercase tracking-[0.25em] mt-2">
+                   Cumplimiento Técnico Real e Inteligencia de Consumo
+                 </p>
               </div>
-              {subscription.planId === 'plan-enterprise' && (
+              <div className="flex flex-wrap gap-2.5">
                 <button
-                  onClick={() => {
-                    const data = assets.map(a => ({ 'ACTIVO': a.name, 'ULT_MTTO': a.lastMaintenanceDate, 'ESTADO': 'VERIFICADO' }));
-                    const ws = XLSX.utils.json_to_sheet(data);
-                    const wb = XLSX.utils.book_new();
-                    XLSX.utils.book_append_sheet(wb, ws, "Auditoria_Mensual");
-                    XLSX.writeFile(wb, `Auditoria_Mensual_${new Date().getMonth()+1}_2026.xlsx`);
-                    toast.success("Auditoría Mensual Firmada generada (Formato Industrial).");
-                  }}
-                  className="px-8 py-4 bg-amber-500 text-black rounded-2xl text-[10px] font-black uppercase tracking-widest shadow-xl shadow-amber-500/20 hover:scale-105 active:scale-95 transition-all flex items-center gap-3"
+                  onClick={() => handleExportAuditExcel(false)}
+                  className="px-5 py-3 bg-white/5 hover:bg-white/10 border border-white/10 text-white rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center gap-2"
                 >
-                  <FileCheck2 className="w-4 h-4" /> Generar Auditoría Mensual Firmada
+                  <Download className="w-4 h-4 text-[#52ffac]" /> Exportar Excel (.xlsx)
                 </button>
-              )}
+                {subscription.planId === 'plan-enterprise' && (
+                  <button
+                    onClick={() => handleExportAuditExcel(true)}
+                    className="px-6 py-3 bg-amber-500 text-black rounded-2xl text-[10px] font-black uppercase tracking-widest shadow-xl shadow-amber-500/20 hover:brightness-110 active:scale-95 transition-all flex items-center gap-2"
+                  >
+                    <FileCheck2 className="w-4 h-4" /> Auditoría Mensual Firmada
+                  </button>
+                )}
+              </div>
            </header>
 
-           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {/* Aquí irían las tarjetas de auditoría existentes o un resumen de cumplimiento */}
-              <div className="p-8 bg-[#121317] border border-white/5 rounded-[2.5rem] space-y-4">
-                 <div className="w-12 h-12 rounded-2xl bg-[#52ffac]/10 flex items-center justify-center text-[#52ffac]">
-                    <ShieldCheck className="w-6 h-6" />
+           {/* KPIs Reales en Vivo */}
+           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="p-6 bg-[#121317] border border-white/10 rounded-[2rem] space-y-3">
+                 <div className="flex justify-between items-start gap-2">
+                   <span className="text-[10px] font-black uppercase tracking-widest text-[#c8c4d9]/70">Índice Operatividad</span>
+                   <div className={`p-2 rounded-xl shrink-0 ${operativityPct >= 95 ? 'bg-[#52ffac]/15 text-[#52ffac]' : operativityPct >= 70 ? 'bg-amber-500/15 text-amber-400' : 'bg-rose-500/15 text-rose-400'}`}>
+                      <ShieldCheck className="w-4 h-4" />
+                   </div>
                  </div>
-                 <h4 className="text-lg font-black text-white uppercase tracking-tight">Índice de Operatividad</h4>
-                 <p className="text-4xl font-black text-[#52ffac] tracking-tighter">98.4%</p>
-                 <p className="text-[9px] text-[#474556] font-bold uppercase">Meta Industrial: &gt;95%</p>
+                 <p className={`text-3xl sm:text-4xl font-black tracking-tighter ${operativityPct >= 95 ? 'text-[#52ffac]' : operativityPct >= 70 ? 'text-amber-400' : 'text-rose-400'}`}>
+                   {operativityPct}%
+                 </p>
+                 <p className="text-[10px] text-[#8a879d] font-bold uppercase">
+                   {okCount} de {totalAudited} al día · Meta &gt;95%
+                 </p>
+              </div>
+
+              <div className="p-6 bg-[#121317] border border-white/10 rounded-[2rem] space-y-3">
+                 <div className="flex justify-between items-start gap-2">
+                   <span className="text-[10px] font-black uppercase tracking-widest text-rose-400">Requieren Atención</span>
+                   <div className="p-2 rounded-xl bg-rose-500/15 text-rose-400 shrink-0">
+                      <ShieldAlert className="w-4 h-4" />
+                   </div>
+                 </div>
+                 <p className="text-3xl sm:text-4xl font-black tracking-tighter text-rose-400">{attentionCount}</p>
+                 <p className="text-[10px] text-[#8a879d] font-bold uppercase">
+                   Vencidos o próximos (≤ 7 días)
+                 </p>
+              </div>
+
+              <div className="p-6 bg-[#121317] border border-white/10 rounded-[2rem] space-y-3">
+                 <div className="flex justify-between items-start gap-2">
+                   <span className="text-[10px] font-black uppercase tracking-widest text-[#c7bfff]">Cargas Combustible</span>
+                   <div className="p-2 rounded-xl bg-[#5d3cfe]/15 text-[#c7bfff] shrink-0">
+                      <Fuel className="w-4 h-4" />
+                   </div>
+                 </div>
+                 <p className="text-3xl sm:text-4xl font-black tracking-tighter text-white">{totalFuelLogs}</p>
+                 <p className={`text-[10px] font-bold uppercase ${totalAnomalies > 0 ? 'text-rose-400' : 'text-[#52ffac]'}`}>
+                   {totalAnomalies > 0 ? `⚠️ ${totalAnomalies} anomalía(s) detectada(s)` : 'Sin anomalías detectadas'}
+                 </p>
+              </div>
+
+              <div className="p-6 bg-[#121317] border border-white/10 rounded-[2rem] space-y-3">
+                 <div className="flex justify-between items-start gap-2">
+                   <span className="text-[10px] font-black uppercase tracking-widest text-amber-400">Gasto Auditado</span>
+                   <div className="p-2 rounded-xl bg-amber-500/15 text-amber-400 shrink-0">
+                      <DollarSign className="w-4 h-4" />
+                   </div>
+                 </div>
+                 <p className="text-3xl sm:text-4xl font-black tracking-tighter text-amber-400">
+                   B/. {totalSpend.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                 </p>
+                 <p className="text-[10px] text-[#8a879d] font-bold uppercase">
+                   Mantenimiento + Combustible
+                 </p>
               </div>
            </div>
+
+           {/* Tabla Real de Cumplimiento por Activo */}
+           <div className="bg-[#121317] border border-white/10 rounded-[2rem] overflow-hidden shadow-xl">
+             <div className="px-6 py-4 border-b border-white/5 flex items-center justify-between">
+               <div>
+                 <h3 className="text-xs font-black text-white uppercase tracking-widest">Matriz de Cumplimiento por Activo</h3>
+                 <p className="text-[10px] text-[#8a879d] font-medium mt-0.5">Estado real de cronograma preventivo y trazabilidad de combustible</p>
+               </div>
+               <span className="px-3 py-1 bg-white/5 border border-white/10 rounded-full text-[9px] font-black text-[#c7bfff] uppercase">
+                 {totalAudited} Activos
+               </span>
+             </div>
+             <div className="overflow-x-auto custom-scrollbar">
+               <table className="w-full text-left border-collapse min-w-[720px]">
+                 <thead>
+                   <tr className="bg-black/40 border-b border-white/5 text-[9px] font-black uppercase tracking-widest text-[#8a879d]">
+                     <th className="p-4">Activo / Placa</th>
+                     <th className="p-4">Último Mtto</th>
+                     <th className="p-4">Próximo Mtto</th>
+                     <th className="p-4 text-center">Combustible</th>
+                     <th className="p-4 text-center">Estado</th>
+                     <th className="p-4 text-right">Reporte</th>
+                   </tr>
+                 </thead>
+                 <tbody className="divide-y divide-white/5 text-xs">
+                   {auditRows.length === 0 ? (
+                     <tr>
+                       <td colSpan={6} className="p-10 text-center text-[#8a879d] font-bold">
+                         Registra tus equipos o vehículos para activar la matriz de auditoría en tiempo real.
+                       </td>
+                     </tr>
+                   ) : (
+                     auditRows.map(r => (
+                       <tr key={r.asset.id} className="hover:bg-white/[0.02] transition-colors">
+                         <td className="p-4">
+                           <div className="font-black text-white uppercase">{r.asset.name}</div>
+                           <div className="text-[10px] text-[#8a879d] font-mono">
+                             {r.asset.licensePlate || r.asset.serialNumber || r.asset.category || 'GENERAL'}
+                           </div>
+                         </td>
+                         <td className="p-4 font-mono text-[#c8c4d9]">{r.asset.lastMaintenanceDate || '---'}</td>
+                         <td className="p-4 font-mono text-white font-bold">{r.dueIso || '---'}</td>
+                         <td className="p-4 text-center">
+                           <span className="font-mono font-bold text-white">{r.fuelLogsCount}</span>
+                           {r.anomalies > 0 && (
+                             <span className="ml-1.5 px-2 py-0.5 bg-rose-500/15 text-rose-400 rounded-full text-[9px] font-black">
+                               {r.anomalies} alerta
+                             </span>
+                           )}
+                         </td>
+                         <td className="p-4 text-center">
+                           <span className={`px-2.5 py-1 rounded-full text-[9px] font-black uppercase border ${
+                             r.status === 'overdue'
+                               ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                               : r.status === 'upcoming'
+                                 ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                                 : 'bg-[#52ffac]/15 text-[#52ffac] border-[#52ffac]/30'
+                           }`}>
+                             {r.status === 'overdue' ? 'Vencido' : r.status === 'upcoming' ? 'Próximo' : 'Al Día'}
+                           </span>
+                         </td>
+                         <td className="p-4 text-right">
+                           <button
+                             onClick={() => openModal('engineeringReport', { asset: r.asset })}
+                             className="px-3 py-1.5 bg-[#5d3cfe]/15 hover:bg-[#5d3cfe] text-[#c7bfff] hover:text-white border border-[#5d3cfe]/30 rounded-xl text-[9px] font-black uppercase transition-all"
+                           >
+                             Ver Ficha
+                           </button>
+                         </td>
+                       </tr>
+                     ))
+                   )}
+                 </tbody>
+               </table>
+             </div>
+           </div>
+
+           {/* Auditoría de Combustible IA integrada en la pestaña Combustible */}
+           {fuelAssets.length > 0 && (
+             <FuelAuditModule
+               assets={fuelAssets}
+               onSaveLog={business.handleAddFuelLog}
+             />
+           )}
         </div>
-      )}
+        );
+      })()}
 
       {clientTab === 'team' && (
         <EnterpriseTeamManager
@@ -1643,6 +1954,8 @@ export default function ClientDashboard() {
           currentSubRole={subRole}
           assets={assets}
           onSwitchSubRole={handleSwitchSubRole}
+          planId={subscription.planId}
+          onUpgrade={() => setTab('client', 'subscriptions')}
         />
       )}
 
@@ -1712,6 +2025,72 @@ export default function ClientDashboard() {
            <button onClick={logout} className="px-12 py-4 border border-rose-500/30 text-rose-500 rounded-2xl text-[10px] font-black uppercase tracking-widest hover:bg-rose-600 hover:text-white transition-all shadow-xl mt-12">Cerrar Sesión Segura</button>
         </div>
       )}
+
+      {/* Modal Global de Emergencia SOS 24/7 con Ubicación GPS Real (accesible desde Dashboard y Mapa de Flota) */}
+      <HomeEmergencySOS
+        isOpen={isHomeSOSOpen}
+        onClose={() => setIsHomeSOSOpen(false)}
+        assets={assets}
+        technicians={technicians}
+        onCallTech={(tech, loc) => {
+          const gpsLine = loc.lat !== null && loc.lng !== null
+            ? ` | GPS: https://www.google.com/maps?q=${loc.lat.toFixed(6)},${loc.lng.toFixed(6)}`
+            : '';
+          const refLine = loc.reference ? ` | Dirección: ${loc.reference}` : '';
+          business.handleRequestQuote(
+            tech.id,
+            loc.assetId || assets[0]?.id || 'unknown',
+            `🚨 EMERGENCIA SOS 24/7${refLine}${gpsLine}`
+          );
+          setIsHomeSOSOpen(false);
+        }}
+        onSendCentralSOS={async (loc) => {
+          const targetAsset = assets.find(a => a.id === loc.assetId) || assets[0];
+          const gpsUrl = loc.lat !== null && loc.lng !== null
+            ? `https://www.google.com/maps?q=${loc.lat.toFixed(6)},${loc.lng.toFixed(6)}`
+            : 'Sin GPS capturado';
+          const coordsLabel = loc.lat !== null && loc.lng !== null
+            ? `${loc.lat.toFixed(5)}, ${loc.lng.toFixed(5)}`
+            : 'Sin coordenadas';
+          const summary = `🚨 EMERGENCIA SOS 24/7 — ${loggedInName || user?.email || 'Cliente'} | Equipo: ${targetAsset?.name || 'General'}${loc.reference ? ` | Dirección: ${loc.reference}` : ''} | GPS: ${gpsUrl}`;
+
+          try {
+            await addDoc(collection(db, "support_tickets"), {
+              userId: user?.uid || 'unknown',
+              userName: loggedInName || 'Cliente',
+              userEmail: user?.email || '',
+              subject: `🚨 EMERGENCIA SOS 24/7: ${targetAsset?.name || 'Asistencia Inmediata'}`,
+              message: summary,
+              priority: 'critical',
+              status: 'open',
+              coordinates: coordsLabel,
+              createdAt: serverTimestamp()
+            });
+            await business.notifyAdmin(
+              `🚨 ALERTA SOS 24/7: ${loggedInName || 'Cliente'}`,
+              `${targetAsset?.name || 'Emergencia'} — ${loc.reference || coordsLabel}`
+            );
+            if (targetAsset?.id && loc.lat !== null && loc.lng !== null) {
+              await updateDoc(doc(db, "assets", targetAsset.id), {
+                latitude: loc.lat,
+                longitude: loc.lng,
+                emergencyAlert: {
+                  active: true,
+                  reportedBy: loggedInName || 'Cliente',
+                  reason: loc.reference || 'Emergencia SOS 24/7',
+                  coordinates: coordsLabel,
+                  timestamp: new Date().toISOString()
+                }
+              }).catch(() => {});
+            }
+            toast.success("🚨 Alerta SOS enviada a Central MantechPro con tu ubicación GPS.");
+            setIsHomeSOSOpen(false);
+          } catch (err) {
+            console.error("Error enviando SOS a central:", err);
+            toast.error("No se pudo enviar la alerta SOS. Intenta nuevamente.");
+          }
+        }}
+      />
     </div>
   );
 }

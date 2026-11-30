@@ -8,6 +8,21 @@ import {
 } from 'lucide-react';
 
 import { toast } from 'react-hot-toast';
+import { Capacitor } from '@capacitor/core';
+import { Geolocation } from '@capacitor/geolocation';
+
+function toLocalIsoDate(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function addLocalDaysIso(days: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  return toLocalIsoDate(d);
+}
 
 interface AssetRegisterModalProps {
   isOpen: boolean;
@@ -41,6 +56,8 @@ export default function AssetRegisterModal({ isOpen, onClose, onAdd, assetToEdit
   const [locationDetails, setLocationDetails] = useState('');
 
   const [formErrors, setFormErrors] = useState<string[]>([]);
+  const [isLocating, setIsLocating] = useState(false);
+  const [hasManualNextDate, setHasManualNextDate] = useState(false);
 
   // --- ESPECIFICACIONES TÉCNICAS DINÁMICAS ---
   const [specs, setSpecs] = useState<any>({});
@@ -92,19 +109,20 @@ export default function AssetRegisterModal({ isOpen, onClose, onAdd, assetToEdit
   }, [type]);
 
   useEffect(() => {
+    if (!isOpen) return;
     if (assetToEdit) {
-      setName(assetToEdit.name);
-      setType(assetToEdit.type);
+      setName(assetToEdit.name || '');
+      setType(assetToEdit.type || 'car');
       setCategory(assetToEdit.category || 'GENERAL');
       setRiskLevel(assetToEdit.riskLevel || 'low');
       setCriticality(assetToEdit.criticalityLevel || 'medium');
-      setDetails(assetToEdit.details);
+      setDetails(assetToEdit.details || '');
       setLicensePlate(assetToEdit.licensePlate || '');
       setDriverName(assetToEdit.driverName || '');
       setMileage(assetToEdit.mileage || 0);
       setUsageHours(assetToEdit.usageHours || 0);
-      setLastMaintenance(assetToEdit.lastMaintenanceDate);
-      setNextMaintenance(assetToEdit.nextMaintenanceDate);
+      setLastMaintenance(assetToEdit.lastMaintenanceDate || toLocalIsoDate(new Date()));
+      setNextMaintenance(assetToEdit.nextMaintenanceDate || '');
       setObservations(assetToEdit.observations || '');
       setSerialNumber(assetToEdit.serialNumber || '');
       setFuelType(assetToEdit.fuelType || 'diesel');
@@ -114,16 +132,32 @@ export default function AssetRegisterModal({ isOpen, onClose, onAdd, assetToEdit
       setLongitude(assetToEdit.longitude?.toString() || '');
       setLocationDetails(assetToEdit.locationDetails || '');
       setSpecs(assetToEdit.specs || {});
+      setFormErrors([]);
+      setHasManualNextDate(Boolean(assetToEdit.nextMaintenanceDate));
     } else {
       setName('');
+      setType('car');
+      setCategory('GENERAL');
+      setRiskLevel('low');
+      setCriticality('medium');
+      setDetails('');
+      setLicensePlate('');
       setDriverName('');
+      setMileage(0);
+      setUsageHours(0);
+      setLastMaintenance(toLocalIsoDate(new Date()));
+      setNextMaintenance('');
+      setObservations('');
+      setSerialNumber('');
+      setFuelType('diesel');
+      setPurchaseDate('');
+      setWarrantyMonths(0);
       setLatitude('');
       setLongitude('');
       setLocationDetails('');
-      setLastMaintenance('');
-      setNextMaintenance('');
       setFormErrors([]);
       setSpecs({});
+      setHasManualNextDate(false);
     }
   }, [assetToEdit, isOpen]);
 
@@ -138,6 +172,47 @@ export default function AssetRegisterModal({ isOpen, onClose, onAdd, assetToEdit
 
   if (!isOpen) return null;
 
+  const handleCaptureLocation = async () => {
+    if (isLocating) return;
+    setIsLocating(true);
+    toast.loading("Obteniendo ubicación GPS...", { id: 'asset-geolocation' });
+
+    try {
+      if (Capacitor.isNativePlatform()) {
+        const perm = await Geolocation.checkPermissions();
+        if (perm.location !== 'granted' && perm.coarseLocation !== 'granted') {
+          await Geolocation.requestPermissions();
+        }
+        const pos = await Geolocation.getCurrentPosition({
+          enableHighAccuracy: true,
+          timeout: 12000
+        });
+        setLatitude(pos.coords.latitude.toFixed(6));
+        setLongitude(pos.coords.longitude.toFixed(6));
+        toast.success("Ubicación capturada con éxito.", { id: 'asset-geolocation', duration: 2500 });
+      } else if ('geolocation' in navigator) {
+        await new Promise<void>((resolve, reject) => {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              setLatitude(pos.coords.latitude.toFixed(6));
+              setLongitude(pos.coords.longitude.toFixed(6));
+              toast.success("Ubicación capturada con éxito.", { id: 'asset-geolocation', duration: 2500 });
+              resolve();
+            },
+            (err) => reject(err),
+            { enableHighAccuracy: true, timeout: 12000, maximumAge: 10000 }
+          );
+        });
+      } else {
+        throw new Error('Geolocation not supported');
+      }
+    } catch {
+      toast.error("Error al obtener ubicación. Verifique permisos GPS.", { id: 'asset-geolocation', duration: 3500 });
+    } finally {
+      setIsLocating(false);
+    }
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const errors: string[] = [];
@@ -148,31 +223,41 @@ export default function AssetRegisterModal({ isOpen, onClose, onAdd, assetToEdit
 
     if (errors.length > 0) {
       setFormErrors(errors);
-      toast.error("Complete los campos marcados en rojo.");
+      toast.error("Complete los campos marcados en rojo.", { id: 'asset-form-validation' });
       return;
     }
 
     if (!assetToEdit && currentAssetsCount >= maxAssets) {
-      toast.error(`Plan agotado (${maxAssets}). Mejore su membresía.`);
+      toast.error(`Plan agotado (${maxAssets}). Mejore su membresía.`, { id: 'asset-plan-limit' });
       return;
     }
 
+    const safeMileage = Math.max(0, Number(mileage) || 0);
+    const safeUsageHours = Math.max(0, Number(usageHours) || 0);
+    const parsedLat = latitude !== '' && !Number.isNaN(Number(latitude)) ? Number(latitude) : undefined;
+    const parsedLng = longitude !== '' && !Number.isNaN(Number(longitude)) ? Number(longitude) : undefined;
+
     onAdd({
-      name, type, category, riskLevel, criticalityLevel: criticality, details,
-      licensePlate: (type === 'car' || type === 'moto') ? (licensePlate || null) : undefined,
+      name: name.trim().slice(0, 150),
+      type,
+      category,
+      riskLevel,
+      criticalityLevel: criticality,
+      details: (details || '').trim().slice(0, 500),
+      licensePlate: (type === 'car' || type === 'moto') ? (licensePlate.trim().slice(0, 30) || null) : undefined,
       driverName: (type === 'car' || type === 'moto' || type === 'industrial_equip') ? (driverName.trim() || undefined) : undefined,
-      mileage: (type === 'car' || type === 'moto') ? Number(mileage) : undefined,
-      usageHours: (type === 'generator' || type === 'industrial_equip') ? Number(usageHours) : undefined,
+      mileage: (type === 'car' || type === 'moto') ? safeMileage : undefined,
+      usageHours: (type === 'generator' || type === 'industrial_equip') ? safeUsageHours : undefined,
       lastMaintenanceDate: lastMaintenance,
       nextMaintenanceDate: nextMaintenance,
-      observations: observations || null,
-      serialNumber: serialNumber || null,
+      observations: observations.trim() || null,
+      serialNumber: serialNumber.trim() || null,
       fuelType: (type === 'car' || type === 'moto') ? (fuelType || null) : undefined,
       purchaseDate: purchaseDate || null,
       warrantyMonths: warrantyMonths > 0 ? Number(warrantyMonths) : undefined,
-      latitude: latitude ? Number(latitude) : undefined,
-      longitude: longitude ? Number(longitude) : undefined,
-      locationDetails: locationDetails || undefined,
+      latitude: parsedLat,
+      longitude: parsedLng,
+      locationDetails: locationDetails.trim() || undefined,
       specs: Object.keys(specs).length > 0 ? specs : undefined
     });
     onClose();
@@ -283,16 +368,11 @@ export default function AssetRegisterModal({ isOpen, onClose, onAdd, assetToEdit
                </div>
                <button
                 type="button"
-                onClick={() => {
-                  navigator.geolocation.getCurrentPosition((pos) => {
-                    setLatitude(pos.coords.latitude.toString());
-                    setLongitude(pos.coords.longitude.toString());
-                    toast.success("Ubicación capturada con éxito.");
-                  }, () => toast.error("Error al obtener ubicación. Verifique permisos."));
-                }}
-                className="md:col-span-2 py-2 bg-white/5 border border-white/10 rounded-xl text-[8px] font-black text-[#5d3cfe] uppercase hover:bg-white/10 transition-all"
+                disabled={isLocating}
+                onClick={handleCaptureLocation}
+                className="md:col-span-2 py-2.5 bg-white/5 border border-white/10 rounded-xl text-[9px] font-black text-[#5d3cfe] uppercase hover:bg-white/10 transition-all disabled:opacity-50 disabled:cursor-wait"
                >
-                 Usar mi ubicación actual
+                 {isLocating ? 'Obteniendo ubicación GPS...' : 'Usar mi ubicación actual'}
                </button>
             </div>
           </div>
@@ -386,7 +466,20 @@ export default function AssetRegisterModal({ isOpen, onClose, onAdd, assetToEdit
              <label className="text-[10px] font-black text-[#474556] uppercase tracking-[0.3em] ml-1">5. Cronograma de Salud</label>
              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-2">
-                   <label className={`text-[9px] font-black uppercase ml-2 flex items-center gap-2 ${formErrors.includes('lastMaintenance') ? 'text-rose-500' : 'text-[#474556]'}`}><CheckCircle2 className="w-3.5 h-3.5" /> Último Mantenimiento *</label>
+                   <div className="flex items-center justify-between ml-2">
+                     <label className={`text-[9px] font-black uppercase flex items-center gap-2 ${formErrors.includes('lastMaintenance') ? 'text-rose-500' : 'text-[#474556]'}`}><CheckCircle2 className="w-3.5 h-3.5" /> Último Mantenimiento *</label>
+                     <button
+                       type="button"
+                       onClick={() => {
+                         const todayStr = toLocalIsoDate(new Date());
+                         setLastMaintenance(todayStr);
+                         setFormErrors(prev => prev.filter(err => err !== 'lastMaintenance'));
+                       }}
+                       className="px-2 py-0.5 bg-white/5 text-[#52ffac] hover:bg-[#52ffac] hover:text-black rounded-md text-[8px] font-black uppercase tracking-wider transition-colors cursor-pointer"
+                     >
+                       Hoy
+                     </button>
+                   </div>
                    <input
                      required
                      type="date"
@@ -395,44 +488,88 @@ export default function AssetRegisterModal({ isOpen, onClose, onAdd, assetToEdit
                         const val = e.target.value;
                         setLastMaintenance(val);
                         setFormErrors(prev => prev.filter(err => err !== 'lastMaintenance'));
-                        if (val) {
-                          const date = new Date(val);
-                          date.setMonth(date.getMonth() + recommendation.months);
-                          setNextMaintenance(date.toISOString().split('T')[0]);
+                        if (val && !hasManualNextDate) {
+                          const date = new Date(`${val}T12:00:00`);
+                          if (!Number.isNaN(date.getTime())) {
+                            date.setMonth(date.getMonth() + recommendation.months);
+                            setNextMaintenance(toLocalIsoDate(date));
+                          }
                         }
                      }}
                      className={`w-full bg-[#0d0e12] border rounded-2xl py-4 px-6 text-sm font-black text-[#52ffac] outline-none [color-scheme:dark] ${formErrors.includes('lastMaintenance') ? 'border-rose-500' : 'border-white/5 focus:border-[#5d3cfe]'}`}
                    />
                 </div>
                 <div className="space-y-2">
-                   <div className="flex items-center justify-between ml-2">
+                   <div className="flex flex-wrap items-center justify-between gap-1.5 ml-2">
                      <label className={`text-[9px] font-black uppercase flex items-center gap-2 ${formErrors.includes('nextMaintenance') ? 'text-rose-500' : 'text-[#474556]'}`}><Calendar className="w-3.5 h-3.5 text-[#5d3cfe]" /> Próximo Mantenimiento *</label>
                      <div className="flex items-center gap-1">
-                       <button
-                         type="button"
-                         onClick={() => {
-                           const d = new Date(Date.now() + 24 * 60 * 60 * 1000);
-                           setNextMaintenance(d.toISOString().split('T')[0]);
-                           setFormErrors(prev => prev.filter(err => err !== 'nextMaintenance'));
-                         }}
-                         className="px-2 py-0.5 bg-[#5d3cfe]/20 text-[#c7bfff] hover:bg-[#5d3cfe] hover:text-white rounded-md text-[8px] font-black uppercase tracking-wider transition-colors cursor-pointer"
-                       >
-                         Mañana
-                       </button>
-                       <button
-                         type="button"
-                         onClick={() => {
-                           const d = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-                           setNextMaintenance(d.toISOString().split('T')[0]);
-                           setFormErrors(prev => prev.filter(err => err !== 'nextMaintenance'));
-                         }}
-                         className="px-2 py-0.5 bg-white/5 text-[#8e8d9f] hover:bg-white/10 hover:text-white rounded-md text-[8px] font-black uppercase tracking-wider transition-colors cursor-pointer"
-                       >
-                         +1 Semana
-                       </button>
+                       {(() => {
+                         const todayIso = addLocalDaysIso(0);
+                         const tomorrowIso = addLocalDaysIso(1);
+                         const nextWeekIso = addLocalDaysIso(7);
+                         return (
+                           <>
+                             <button
+                               type="button"
+                               onClick={() => {
+                                 setNextMaintenance(todayIso);
+                                 setHasManualNextDate(true);
+                                 setFormErrors(prev => prev.filter(err => err !== 'nextMaintenance'));
+                               }}
+                               className={`px-2 py-0.5 rounded-md text-[8px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
+                                 nextMaintenance === todayIso
+                                   ? 'bg-[#52ffac] text-black'
+                                   : 'bg-[#52ffac]/15 text-[#52ffac] hover:bg-[#52ffac] hover:text-black'
+                               }`}
+                             >
+                               Hoy
+                             </button>
+                             <button
+                               type="button"
+                               onClick={() => {
+                                 setNextMaintenance(tomorrowIso);
+                                 setHasManualNextDate(true);
+                                 setFormErrors(prev => prev.filter(err => err !== 'nextMaintenance'));
+                               }}
+                               className={`px-2 py-0.5 rounded-md text-[8px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
+                                 nextMaintenance === tomorrowIso
+                                   ? 'bg-[#5d3cfe] text-white'
+                                   : 'bg-[#5d3cfe]/20 text-[#c7bfff] hover:bg-[#5d3cfe] hover:text-white'
+                               }`}
+                             >
+                               Mañana
+                             </button>
+                             <button
+                               type="button"
+                               onClick={() => {
+                                 setNextMaintenance(nextWeekIso);
+                                 setHasManualNextDate(true);
+                                 setFormErrors(prev => prev.filter(err => err !== 'nextMaintenance'));
+                               }}
+                               className={`px-2 py-0.5 rounded-md text-[8px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
+                                 nextMaintenance === nextWeekIso
+                                   ? 'bg-white text-black'
+                                   : 'bg-white/5 text-[#8e8d9f] hover:bg-white/10 hover:text-white'
+                               }`}
+                             >
+                               +1 Semana
+                             </button>
+                           </>
+                         );
+                       })()}
                      </div>
                    </div>
-                   <input required type="date" value={nextMaintenance} onChange={e => { setNextMaintenance(e.target.value); setFormErrors(prev => prev.filter(err => err !== 'nextMaintenance')); }} className={`w-full bg-[#0d0e12] border rounded-2xl py-4 px-6 text-sm font-black text-[#5d3cfe] outline-none [color-scheme:dark] ${formErrors.includes('nextMaintenance') ? 'border-rose-500' : 'border-white/5 focus:border-[#5d3cfe]'}`} />
+                   <input
+                     required
+                     type="date"
+                     value={nextMaintenance}
+                     onChange={e => {
+                       setNextMaintenance(e.target.value);
+                       setHasManualNextDate(Boolean(e.target.value));
+                       setFormErrors(prev => prev.filter(err => err !== 'nextMaintenance'));
+                     }}
+                     className={`w-full bg-[#0d0e12] border rounded-2xl py-4 px-6 text-sm font-black text-[#5d3cfe] outline-none [color-scheme:dark] ${formErrors.includes('nextMaintenance') ? 'border-rose-500' : 'border-white/5 focus:border-[#5d3cfe]'}`}
+                   />
                    {nextMaintenance && (
                      <p className="text-[10px] font-bold text-[#52ffac] ml-2">
                        📅 Programado: {new Date(`${nextMaintenance}T12:00:00`).toLocaleDateString('es-PA', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
@@ -443,19 +580,39 @@ export default function AssetRegisterModal({ isOpen, onClose, onAdd, assetToEdit
 
              {nextMaintenance && (() => {
                const due = new Date(`${nextMaintenance}T12:00:00`);
+               const todayMid = new Date(`${toLocalIsoDate(new Date())}T12:00:00`);
+               const daysLeft = Math.round((due.getTime() - todayMid.getTime()) / 86400000);
                const alertDate = new Date(due.getTime() - 7 * 24 * 60 * 60 * 1000);
                const formattedAlert = !isNaN(alertDate.getTime())
                  ? alertDate.toLocaleDateString('es-PA', { day: '2-digit', month: '2-digit', year: 'numeric' })
                  : '';
+
+               let badgeTitle = 'Alerta Preventiva Automática (Firebase Push)';
+               let messageNode: React.ReactNode = (
+                 <>El sistema te avisará desde el <span className="text-[#52ffac] font-black">{formattedAlert}</span> (7 días antes), a los 3 días, 1 día antes y el mismo día.</>
+               );
+
+               if (daysLeft === 0) {
+                 badgeTitle = 'Alerta Inmediata — Programado para Hoy';
+                 messageNode = <>Al guardar recibirás notificación push <span className="text-[#52ffac] font-black">hoy mismo</span> en tu celular vía Firebase.</>;
+               } else if (daysLeft === 1) {
+                 badgeTitle = 'Alerta Inmediata + Recordatorio Mañana';
+                 messageNode = <>Al guardar recibirás confirmación hoy y recordatorio push <span className="text-[#52ffac] font-black">mañana a las 8:00 AM</span>.</>;
+               } else if (daysLeft > 1 && daysLeft <= 7) {
+                 badgeTitle = `Alerta Activa (En ${daysLeft} días)`;
+                 messageNode = <>Recibirás aviso inmediato al guardar y recordatorios automáticos antes y el día <span className="text-[#52ffac] font-black">{nextMaintenance}</span>.</>;
+               } else if (daysLeft < 0) {
+                 badgeTitle = `Fecha Vencida (${Math.abs(daysLeft)} día${Math.abs(daysLeft) === 1 ? '' : 's'})`;
+                 messageNode = <>El mantenimiento figura vencido: al guardar recibirás una alerta prioritaria en tu celular.</>;
+               }
+
                return (
                  <div className="p-4 bg-amber-500/10 border border-amber-500/20 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-fade-in">
                     <div className="flex items-center gap-3">
                        <ShieldAlert className="w-5 h-5 text-amber-500 shrink-0" />
                        <div>
-                          <p className="text-[8px] font-black text-amber-500 uppercase tracking-widest">Alerta Preventiva Automática (1 Semana Antes)</p>
-                          <p className="text-[10px] font-bold text-white/90">
-                            El sistema te avisará el <span className="text-[#52ffac] font-black">{formattedAlert}</span> (7 días antes de tu próximo mantenimiento).
-                          </p>
+                          <p className="text-[8px] font-black text-amber-500 uppercase tracking-widest">{badgeTitle}</p>
+                          <p className="text-[10px] font-bold text-white/90">{messageNode}</p>
                        </div>
                     </div>
                     {lastMaintenance && (

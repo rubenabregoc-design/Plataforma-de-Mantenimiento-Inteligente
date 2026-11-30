@@ -104,13 +104,17 @@ body {
   overflow: hidden !important;
 }
 
-.custom-scrollbar-hidden {
+.custom-scrollbar-hidden,
+.no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
 
-.custom-scrollbar-hidden::-webkit-scrollbar {
+.custom-scrollbar-hidden::-webkit-scrollbar,
+.no-scrollbar::-webkit-scrollbar {
   display: none;
+  width: 0;
+  height: 0;
 }
 
 .mask-fade-right {

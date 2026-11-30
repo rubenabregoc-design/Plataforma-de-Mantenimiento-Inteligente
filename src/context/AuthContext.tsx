@@ -23,8 +23,7 @@ import { auth, db } from "../firebase";
 import { UserSubscription } from '../types';
 import { logActivity } from '../services/auditService';
 import { toast } from 'react-hot-toast';
-import { LocalNotifications } from '@capacitor/local-notifications';
-import { registerPushToken } from '../services/pushNotifications';
+import { registerPushToken, unregisterPushToken } from '../services/pushNotifications';
 import { getUserEncryptionPatch, decryptUserProfile } from '../utils/cryptoVault';
 
 interface AuthContextType {
@@ -39,8 +38,31 @@ interface AuthContextType {
   profileImage: string;
   selectedTechProfileId: string | null;
   daysUntilExpiration: number | null;
+  graceDaysRemaining: number | null;
   logout: () => Promise<void>;
   updateUserSubscription: (newSub: UserSubscription) => Promise<void>;
+}
+
+const GRACE_PERIOD_DAYS = 3;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function parseBillingEndMs(rawDate: any): number | null {
+  if (!rawDate) return null;
+  if (typeof rawDate?.toDate === 'function') {
+    const d = rawDate.toDate();
+    return Number.isNaN(d.getTime()) ? null : d.getTime();
+  }
+  if (typeof rawDate === 'string') {
+    const trimmed = rawDate.trim();
+    // Si viene solo fecha YYYY-MM-DD, respetar todo el día en hora Panamá (UTC-5)
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      const parsed = new Date(`${trimmed}T23:59:59-05:00`).getTime();
+      return Number.isNaN(parsed) ? null : parsed;
+    }
+    const parsed = new Date(trimmed).getTime();
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -57,6 +79,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [profileImage, setProfileImage] = useState('');
   const [selectedTechProfileId, setSelectedTechProfileId] = useState<string | null>(localStorage.getItem('mantech_logged_tech_id'));
   const [daysUntilExpiration, setDaysUntilExpiration] = useState<number | null>(null);
+  const [graceDaysRemaining, setGraceDaysRemaining] = useState<number | null>(null);
 
   const [subscription, setSubscription] = useState<UserSubscription>({
     planId: 'plan-free',
@@ -68,11 +91,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
-      toast.success("Enlace restablecido con la Central.");
+      toast.success("Enlace restablecido con la Central.", { id: 'network-status', duration: 2500 });
     };
     const handleOffline = () => {
       setIsOnline(false);
-      toast.error("Señal perdida. Verifique su conexión DNS / Internet.", { duration: 10000 });
+      toast.error("Señal perdida. Verifique su conexión DNS / Internet.", { id: 'network-status', duration: 6000 });
     };
 
     window.addEventListener('online', handleOnline);
@@ -84,9 +107,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (firebaseUser) {
         setUser(firebaseUser);
         setLoggedInEmail(firebaseUser.email || '');
-
-        // Registrar token FCM para notificaciones push en celular
-        registerPushToken(firebaseUser.uid).catch(console.error);
 
         const userRef = doc(db, "users", firebaseUser.uid);
 
@@ -133,22 +153,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             }
 
             if (data.subscription) {
-              const isCorporateAccount =
-                resolvedName.toLowerCase().includes('kelvin') ||
-                data.plan === 'enterprise' ||
-                data.subscription.status === 'expired';
-              if (isCorporateAccount && data.subscription.planId === 'plan-free') {
-                const restoredSub: UserSubscription = {
-                  planId: 'plan-enterprise',
-                  status: 'active',
-                  startDate: new Date().toISOString(),
-                  nextBillingDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString()
-                };
-                updateDoc(userRef, { subscription: restoredSub });
-                setSubscription(restoredSub);
-              } else {
-                setSubscription(data.subscription);
-              }
+              setSubscription(data.subscription);
             } else {
               // Si el usuario existe pero no tiene el campo subscription, lo inicializamos
               const defaultSub: UserSubscription = {
@@ -240,67 +245,189 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
-  // Expiration Guard: Protocolo de Retorno a Plan Gratis tras impago
+  // Registrar token FCM multi-dispositivo (Android / iOS / Web) una vez resuelto el perfil en Firestore
   useEffect(() => {
-    if (!isLoggedIn || !userData) return;
+    if (!isLoggedIn || !user?.uid) return;
+    registerPushToken(user.uid).catch(console.error);
+  }, [isLoggedIn, user?.uid]);
+
+  // Expiration Guard: 3 días de gracia + degradación real a Plan Gratis / Standard tras impago
+  useEffect(() => {
+    if (!isLoggedIn || !userData || !user?.uid) return;
 
     const checkExpiration = async () => {
-      const now = new Date();
-      const expiry = new Date(subscription.nextBillingDate);
+      // Cuentas exentas, administradores o conductores de flota no degradan aquí
+      if (role === 'admin' || role === 'driver' || userData.subscriptionExempt === true) {
+        setDaysUntilExpiration(null);
+        setGraceDaysRemaining(null);
+        return;
+      }
 
-      // Calcular días restantes
-      const diffTime = expiry.getTime() - now.getTime();
-      const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-      setDaysUntilExpiration(diffDays);
+      const isTech = role === 'tech';
+      const freePlanId = isTech ? 'plan-basic' : 'plan-free';
+      const freePlanShort = isTech ? 'basic' : 'free';
+      const isPaidPlan = Boolean(subscription.planId && subscription.planId !== freePlanId);
 
-      // --- PROTOCOLO DE NOTIFICACIÓN PUSH (24 HORAS ANTES) ---
-      if (diffDays === 1 && subscription.status === 'active' && subscription.planId !== 'plan-free') {
-        try {
-          const hasNotified = localStorage.getItem(`mantech_notif_expiry_${subscription.nextBillingDate}`);
-          if (!hasNotified) {
-            // 1. Notificación Local (Push Nativa en Celular)
-            await LocalNotifications.schedule({
-              notifications: [
-                {
-                  title: "⚠️ ACCESO POR EXPIRAR",
-                  body: "Tu suscripción MantechPro vence en 24 horas. Renueva ahora para mantener tus beneficios premium.",
-                  id: 101,
-                  schedule: { at: new Date(Date.now() + 1000) }
-                }
-              ]
-            });
+      if (!isPaidPlan) {
+        setDaysUntilExpiration(null);
+        setGraceDaysRemaining(null);
+        return;
+      }
 
-            // 2. Registro en Firestore para Centro de Notificaciones (UI)
-            await addDoc(collection(db, "notifications"), {
-              userId: user!.uid,
-              title: "🚀 Renovación Urgente",
-              body: "Tu acceso premium expira en 24 horas. Haz clic para renovar vía Yappy.",
+      const expiryMs = parseBillingEndMs(subscription.nextBillingDate);
+      if (!expiryMs) {
+        setDaysUntilExpiration(null);
+        setGraceDaysRemaining(null);
+        return;
+      }
+
+      const nowMs = Date.now();
+      const expiryIso = new Date(expiryMs).toISOString().split('T')[0];
+      const graceEndsMs = expiryMs + GRACE_PERIOD_DAYS * DAY_MS;
+      const graceEndsIso = new Date(graceEndsMs).toISOString();
+
+      // A) Aún dentro del período pagado
+      if (nowMs <= expiryMs) {
+        const diffDays = Math.max(0, Math.ceil((expiryMs - nowMs) / DAY_MS));
+        setDaysUntilExpiration(diffDays);
+        setGraceDaysRemaining(null);
+
+        // Avisos preventivos 3 días y 1 día antes del vencimiento (deduplicados con el servidor)
+        if ((diffDays === 3 || diffDays === 1) && subscription.status === 'active') {
+          const dedupId = `fcm_sub_warn_${user.uid}_${expiryIso}_d${diffDays}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 140);
+          if (!localStorage.getItem(dedupId)) {
+            try {
+              await setDoc(doc(db, "notifications", dedupId), {
+                userId: user.uid,
+                title: diffDays === 1 ? "⚠️ Tu Plan Vence Mañana" : "⏳ Tu Suscripción Vence en 3 Días",
+                body: diffDays === 1
+                  ? "Tu suscripción MantechPro vence en menos de 24 horas. Renueva para evitar entrar en período de gracia."
+                  : "Tu suscripción MantechPro vence en 3 días. Renueva a tiempo para mantener todos tus beneficios activos.",
+                type: 'billing',
+                metadata: { expiryDate: expiryIso, daysLeft: String(diffDays) },
+                createdAt: serverTimestamp(),
+                read: false
+              });
+              localStorage.setItem(dedupId, '1');
+            } catch (e) { console.error("Push warning error:", e); }
+          }
+        }
+        return;
+      }
+
+      // B) Venció, pero está dentro de los 3 días de gracia
+      if (nowMs <= graceEndsMs) {
+        const remainingGrace = Math.max(1, Math.ceil((graceEndsMs - nowMs) / DAY_MS));
+        setDaysUntilExpiration(0);
+        setGraceDaysRemaining(remainingGrace);
+
+        // Marcar estado grace_period en Firestore si estaba 'active'
+        if (subscription.status === 'active' || subscription.graceEndsAt !== graceEndsIso) {
+          if (subscription.status !== 'pending_payment_verification') {
+            const graceSub: UserSubscription = {
+              ...subscription,
+              status: 'grace_period',
+              graceEndsAt: graceEndsIso
+            };
+            try {
+              await updateDoc(doc(db, "users", user.uid), { subscription: graceSub });
+              setSubscription(graceSub);
+            } catch (e) { console.error("Error marcando período de gracia:", e); }
+          }
+        }
+
+        const dedupId = `fcm_sub_grace_${user.uid}_${expiryIso}_g${remainingGrace}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 140);
+        if (!localStorage.getItem(dedupId) && subscription.status !== 'pending_payment_verification') {
+          try {
+            await setDoc(doc(db, "notifications", dedupId), {
+              userId: user.uid,
+              title: `⚠️ Período de Gracia (${remainingGrace} ${remainingGrace === 1 ? 'día restante' : 'días restantes'})`,
+              body: `Tu suscripción venció. Tienes ${remainingGrace} ${remainingGrace === 1 ? 'día' : 'días'} de gracia antes de pasar automáticamente a ${isTech ? 'Técnico Standard (20% comisión)' : 'Plan Gratis (máx. 5 activos)'}.`,
               type: 'billing',
+              metadata: { expiryDate: expiryIso, graceDaysRemaining: String(remainingGrace) },
               createdAt: serverTimestamp(),
               read: false
             });
-
-            localStorage.setItem(`mantech_notif_expiry_${subscription.nextBillingDate}`, 'true');
-          }
-        } catch (e) { console.error("Push Error:", e); }
+            localStorage.setItem(dedupId, '1');
+          } catch (e) { console.error("Push grace error:", e); }
+        }
+        return;
       }
 
-      // Si la fecha actual superó la de facturación, extender ciclo activo automáticamente
-      if (now > expiry && subscription.planId !== 'plan-free' && subscription.status === 'active') {
-        const renewedSub: UserSubscription = {
-          ...subscription,
-          status: 'active',
-          nextBillingDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()
+      // C) Pasaron los 3 días de gracia -> Degradación REAL a Plan Gratis / Standard
+      // Si el usuario ya envió comprobante de pago (pending_payment_verification), damos 48h extra para que el admin valide
+      if (subscription.status === 'pending_payment_verification' && nowMs <= graceEndsMs + 2 * DAY_MS) {
+        setDaysUntilExpiration(0);
+        setGraceDaysRemaining(1);
+        return;
+      }
+
+      setDaysUntilExpiration(null);
+      setGraceDaysRemaining(0);
+
+      const nowIso = new Date(nowMs).toISOString();
+      const downgradedSub: UserSubscription = {
+        planId: freePlanId,
+        status: 'expired',
+        startDate: subscription.startDate || nowIso,
+        nextBillingDate: subscription.nextBillingDate,
+        previousPlanId: subscription.planId,
+        graceEndsAt: graceEndsIso,
+        downgradedAt: nowIso,
+        pendingPlanId: null
+      };
+
+      try {
+        const userPatch: Record<string, any> = {
+          plan: freePlanShort,
+          subscription: downgradedSub
         };
-        await updateDoc(doc(db, "users", user!.uid), { subscription: renewedSub });
-        setSubscription(renewedSub);
+        // Si era dueño en modo vista previa de coordinador, volver a vista dueño
+        if (!userData.companyId && userData.subRole) {
+          userPatch.subRole = null;
+          try { localStorage.removeItem('mantech_active_subrole'); } catch (_) {}
+        }
+
+        await updateDoc(doc(db, "users", user.uid), userPatch);
+        setSubscription(downgradedSub);
+
+        if (isTech) {
+          const techId = userData.techId || `tech-${user.uid}`;
+          await updateDoc(doc(db, "technicians", techId), { plan: 'basic' }).catch(() => {});
+        }
+
+        const dedupId = `fcm_sub_downgrade_${user.uid}_${expiryIso}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 140);
+        if (!localStorage.getItem(dedupId)) {
+          await setDoc(doc(db, "notifications", dedupId), {
+            userId: user.uid,
+            title: isTech ? "🔻 Plan Cambiado a Técnico Standard" : "🔻 Plan Cambiado a Gratis",
+            body: isTech
+              ? "Finalizó tu período de gracia de 3 días. Tu perfil pasó a Plan Standard (comisión 20%). Renueva cuando gustes para recuperar tus beneficios Pro/Élite."
+              : "Finalizó tu período de gracia de 3 días. Tu cuenta pasó a Plan Gratis (hasta 5 activos). Tus equipos registrados siguen seguros; renueva para reactivar Flota y módulos avanzados.",
+            type: 'billing',
+            metadata: { previousPlanId: subscription.planId, downgradedAt: nowIso },
+            createdAt: serverTimestamp(),
+            read: false
+          });
+          localStorage.setItem(dedupId, '1');
+        }
+
+        toast.error(
+          isTech
+            ? "Tu suscripción venció tras 3 días de gracia. Tu cuenta volvió a Técnico Standard."
+            : "Tu suscripción venció tras 3 días de gracia. Tu cuenta volvió a Plan Gratis.",
+          { id: 'sub-downgrade-toast', duration: 7000 }
+        );
+      } catch (e) {
+        console.error("Error ejecutando degradación de suscripción:", e);
       }
     };
 
     checkExpiration();
-  }, [userData, isLoggedIn, subscription.nextBillingDate, role, subscription.planId, user]);
+  }, [userData, isLoggedIn, subscription.nextBillingDate, subscription.status, role, subscription.planId, user]);
 
   const logout = async () => {
+    await unregisterPushToken(user?.uid).catch(() => {});
     await signOut(auth);
   };
 
@@ -323,6 +450,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       profileImage,
       selectedTechProfileId,
       daysUntilExpiration,
+      graceDaysRemaining,
       logout,
       updateUserSubscription
     }}>

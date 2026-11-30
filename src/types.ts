@@ -413,10 +413,13 @@ export interface SubscriptionPlan {
 
 export interface UserSubscription {
   planId: string;
-  status: 'active' | 'expired' | 'canceled' | 'pending_payment_verification';
+  status: 'active' | 'grace_period' | 'expired' | 'canceled' | 'pending_payment_verification';
   startDate: string;
   nextBillingDate: string;
-  pendingPlanId?: string;
+  pendingPlanId?: string | null;
+  graceEndsAt?: string | null;
+  previousPlanId?: string | null;
+  downgradedAt?: string | null;
 }
 
 export interface WalletTransaction {

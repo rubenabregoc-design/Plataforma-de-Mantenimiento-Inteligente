@@ -12,11 +12,12 @@ interface AssetIntelligentCardProps {
   onEdit?: (asset: Asset) => void;
   onDelete?: (id: string) => void;
   isSelected?: boolean;
+  isHighlighted?: boolean;
   onToggleSelect?: (id: string) => void;
   key?: any;
 }
 
-export default function AssetIntelligentCard({ asset, requests, onOpenDetails, onOpenPreTrip, onFindExpert, onEdit, onDelete, isSelected, onToggleSelect }: AssetIntelligentCardProps) {
+export default function AssetIntelligentCard({ asset, requests, onOpenDetails, onOpenPreTrip, onFindExpert, onEdit, onDelete, isSelected, isHighlighted, onToggleSelect }: AssetIntelligentCardProps) {
   // --- MOTOR FINANCIERO INTEGRAL (GASOLINA + SERVICIOS) ---
   const assetRequests = requests.filter(r => r.assetId === asset.id && r.status === 'completed');
   const maintenanceSpend = assetRequests.reduce((sum, r) => sum + (r.price || 0), 0);
@@ -58,7 +59,22 @@ export default function AssetIntelligentCard({ asset, requests, onOpenDetails, o
   const isRealEstate = asset.type === 'house' || asset.category === 'PH';
 
   return (
-    <div className={`bg-[#121317] border rounded-[1.5rem] sm:rounded-[2.5rem] overflow-hidden group transition-all shadow-2xl ${isSelected ? 'border-[#5d3cfe] ring-2 ring-[#5d3cfe]/60' : 'border-white/5 hover:border-[#5d3cfe]/50'}`}>
+    <div
+      id={`asset-card-${asset.id}`}
+      className={`bg-[#121317] border rounded-[1.5rem] sm:rounded-[2.5rem] overflow-hidden group transition-all shadow-2xl scroll-mt-24 ${
+        isHighlighted
+          ? 'border-[#52ffac] ring-2 ring-[#52ffac]/80 shadow-[0_0_40px_rgba(82,255,172,0.3)]'
+          : isSelected
+            ? 'border-[#5d3cfe] ring-2 ring-[#5d3cfe]/60'
+            : 'border-white/5 hover:border-[#5d3cfe]/50'
+      }`}
+    >
+      {isHighlighted && (
+        <div className="px-4 py-2 bg-[#52ffac] text-[#0d0e12] text-[9px] font-black uppercase tracking-[0.2em] flex items-center justify-center gap-2 animate-pulse">
+          <ShieldAlert className="w-3.5 h-3.5" />
+          <span>Equipo de la notificación activa</span>
+        </div>
+      )}
       {/* Visual Header */}
       <div className="bg-gradient-to-br from-[#1c1d21] to-[#0d0e12] p-4 sm:p-5 relative overflow-hidden">
         {/* Fila Superior: Badges y Botones de Acción */}

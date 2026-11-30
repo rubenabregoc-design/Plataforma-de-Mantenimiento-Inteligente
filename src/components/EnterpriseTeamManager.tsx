@@ -19,6 +19,8 @@ interface EnterpriseTeamManagerProps {
   currentSubRole?: 'fleet_coordinator' | 'building_coordinator' | null;
   assets: Asset[];
   onSwitchSubRole: (subRole: 'fleet_coordinator' | 'building_coordinator' | null) => void;
+  planId?: string;
+  onUpgrade?: () => void;
 }
 
 interface BulkRow {
@@ -45,9 +47,12 @@ export default function EnterpriseTeamManager({
   companyName,
   currentSubRole,
   assets,
-  onSwitchSubRole
+  onSwitchSubRole,
+  planId = 'plan-enterprise',
+  onUpgrade
 }: EnterpriseTeamManagerProps) {
   const [members, setMembers] = useState<any[]>([]);
+  const isProPlan = planId === 'plan-pro';
 
   // --- Estado para Crear Cuenta de Coordinador de Flota (con su propio correo y clave) ---
   const [fleetCoordName, setFleetCoordName] = useState('');
@@ -157,6 +162,15 @@ export default function EnterpriseTeamManager({
 
   // --- Crear Coordinador Individual (Flota o Edificio) ---
   const handleCreateCoordinator = async (coordType: 'fleet_coordinator' | 'building_coordinator') => {
+    const existingCoordinators = members.filter(
+      m => m.targetType === 'fleet_coordinator' || m.targetType === 'building_coordinator'
+    ).length;
+    if (isProPlan && existingCoordinators >= 1) {
+      toast.error('Tu Plan Profesional permite máximo 1 Supervisor activo. Actualiza a Enterprise para coordinadores ilimitados y creación en lote.');
+      onUpgrade?.();
+      return;
+    }
+
     const isFleet = coordType === 'fleet_coordinator';
     const name = (isFleet ? fleetCoordName : bldgCoordName).trim();
     const email = (isFleet ? fleetCoordEmail : bldgCoordEmail).toLowerCase().trim();
@@ -483,9 +497,34 @@ export default function EnterpriseTeamManager({
 
   const fleetCoordinators = members.filter(m => m.targetType === 'fleet_coordinator');
   const buildingCoordinators = members.filter(m => m.targetType === 'building_coordinator');
+  const totalCoordinators = fleetCoordinators.length + buildingCoordinators.length;
+  const proLimitReached = isProPlan && totalCoordinators >= 1;
 
   return (
     <div className="max-w-5xl mx-auto space-y-6 sm:space-y-8 animate-fade-in pb-20">
+      {isProPlan && (
+        <div className="bg-[#5d3cfe]/10 border border-[#5d3cfe]/30 p-4 sm:p-5 rounded-3xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <span className="text-[9px] font-black uppercase tracking-widest text-[#c7bfff]">
+              Plan Profesional — Cupo de Supervisores: {totalCoordinators} / 1
+            </span>
+            <p className="text-xs text-white/80 font-medium">
+              {proLimitReached
+                ? 'Ya alcanzaste tu cupo de 1 Supervisor incluido en Profesional. Mejora a Enterprise para coordinadores ilimitados y creación en lote.'
+                : 'Puedes crear 1 Supervisor (de Flota o de Edificio). Para coordinadores ilimitados y creación en lote de personal, actualiza a Enterprise.'}
+            </p>
+          </div>
+          {onUpgrade && (
+            <button
+              type="button"
+              onClick={onUpgrade}
+              className="px-4 py-2.5 bg-[#5d3cfe] hover:brightness-110 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shrink-0 transition-all"
+            >
+              Ver Enterprise ➔
+            </button>
+          )}
+        </div>
+      )}
       {/* HEADER */}
       <header className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-[#121317] border border-white/10 p-5 sm:p-6 rounded-3xl">
         <div>
@@ -599,11 +638,15 @@ export default function EnterpriseTeamManager({
               />
               <button
                 type="button"
-                disabled={isCreatingFleetCoord}
+                disabled={isCreatingFleetCoord || proLimitReached}
                 onClick={() => handleCreateCoordinator('fleet_coordinator')}
                 className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-black text-xs uppercase tracking-wider transition-all shadow-lg shadow-amber-500/20 disabled:opacity-50"
               >
-                {isCreatingFleetCoord ? 'Creando Usuario en Firebase...' : '+ Crear Usuario Coordinador de Flota'}
+                {proLimitReached
+                  ? '🔒 Cupo Plan Profesional (1/1 Supervisor)'
+                  : isCreatingFleetCoord
+                    ? 'Creando Usuario en Firebase...'
+                    : '+ Crear Usuario Coordinador de Flota'}
               </button>
             </div>
 
@@ -692,11 +735,15 @@ export default function EnterpriseTeamManager({
               />
               <button
                 type="button"
-                disabled={isCreatingBldgCoord}
+                disabled={isCreatingBldgCoord || proLimitReached}
                 onClick={() => handleCreateCoordinator('building_coordinator')}
                 className="w-full py-3 rounded-xl bg-[#52ffac] hover:brightness-110 text-black font-black text-xs uppercase tracking-wider transition-all shadow-lg shadow-[#52ffac]/20 disabled:opacity-50"
               >
-                {isCreatingBldgCoord ? 'Creando Usuario en Firebase...' : '+ Crear Usuario Coordinador de Edificio'}
+                {proLimitReached
+                  ? '🔒 Cupo Plan Profesional (1/1 Supervisor)'
+                  : isCreatingBldgCoord
+                    ? 'Creando Usuario en Firebase...'
+                    : '+ Crear Usuario Coordinador de Edificio'}
               </button>
             </div>
 
@@ -728,7 +775,31 @@ export default function EnterpriseTeamManager({
         </div>
       )}
 
-      {/* 2. CREADOR EN LOTE DE CONDUCTORES Y TÉCNICOS CON CONTRASEÑA POR DEFECTO */}
+      {/* 2. CREADOR EN LOTE DE CONDUCTORES Y TÉCNICOS CON CONTRASEÑA POR DEFECTO (EXCLUSIVO ENTERPRISE) */}
+      {isProPlan ? (
+        <div className="bg-[#121317] border border-amber-500/30 p-6 sm:p-8 rounded-3xl flex flex-col md:flex-row md:items-center justify-between gap-6 shadow-xl">
+          <div className="space-y-2">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-400 text-[9px] font-black uppercase tracking-widest">
+              <Lock className="w-3 h-3" /> Exclusivo Plan Enterprise
+            </span>
+            <h3 className="text-base sm:text-lg font-black text-white uppercase tracking-tight">
+              Creación en Lote de Conductores y Técnicos
+            </h3>
+            <p className="text-xs text-[#c8c4d9] max-w-xl leading-relaxed">
+              Tu Plan Profesional incluye <b>1 Supervisor individual</b>. Actualiza a <b>Enterprise</b> para aprovisionar decenas de conductores y técnicos de edificio en lote desde tabla o pegado masivo con clave temporal.
+            </p>
+          </div>
+          {onUpgrade && (
+            <button
+              type="button"
+              onClick={onUpgrade}
+              className="px-6 py-3.5 bg-amber-500 hover:bg-amber-400 text-black rounded-2xl text-[10px] font-black uppercase tracking-widest shadow-lg shadow-amber-500/20 transition-all shrink-0"
+            >
+              Actualizar a Enterprise ➔
+            </button>
+          )}
+        </div>
+      ) : (
       <div className="bg-[#121317] border border-white/10 p-4 sm:p-6 rounded-3xl space-y-5 sm:space-y-6">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 border-b border-white/5 pb-4">
           <div>
@@ -947,6 +1018,7 @@ export default function EnterpriseTeamManager({
           </div>
         )}
       </div>
+      )}
 
       {/* 3. DIRECTORIO DE COORDINADORES, CONDUCTORES Y TÉCNICOS DEL EDIFICIO */}
       <div className="bg-[#121317] border border-white/10 p-6 rounded-3xl space-y-4">
