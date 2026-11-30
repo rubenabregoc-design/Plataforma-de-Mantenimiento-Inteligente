@@ -12,9 +12,16 @@ export default function AppRouter(props: any) {
   const [minSplashElapsed, setMinSplashElapsed] = useState(false);
 
   useEffect(() => {
+    const TOTAL_SPLASH_MS = 2500;
+    const elapsedSinceLoad = typeof performance !== 'undefined' ? performance.now() : 0;
+    const remainingMs = Math.max(0, Math.round(TOTAL_SPLASH_MS - elapsedSinceLoad));
+    if (remainingMs === 0) {
+      setMinSplashElapsed(true);
+      return;
+    }
     const timer = setTimeout(() => {
       setMinSplashElapsed(true);
-    }, 2200);
+    }, remainingMs);
     return () => clearTimeout(timer);
   }, []);
 
