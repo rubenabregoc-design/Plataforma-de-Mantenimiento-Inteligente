@@ -7,6 +7,10 @@ import './i18n';
 import {AuthProvider} from './context/AuthContext';
 import {DataProvider} from './context/DataContext';
 import {UIProvider} from './context/UIContext';
+import {initNotificationActionListeners} from './services/pushNotifications';
+
+// Capturar toques en notificaciones (cold start / background) antes de montar React
+initNotificationActionListeners();
 
 // Auto-recuperación si el navegador tenía una versión en caché previa a un despliegue
 window.addEventListener('vite:preloadError', (event) => {

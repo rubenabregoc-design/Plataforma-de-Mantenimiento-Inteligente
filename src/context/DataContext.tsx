@@ -13,6 +13,7 @@ interface DataContextType {
   inventory: InventoryItem[];
   agenda: AgendaEvent[];
   isDataLoading: boolean;
+  assetsLoaded: boolean;
 }
 
 const DataContext = createContext<DataContextType | undefined>(undefined);
@@ -26,12 +27,21 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [agenda, setAgenda] = useState<AgendaEvent[]>([]);
   const [isDataLoading, setIsDataLoading] = useState(true);
+  const [assetsLoaded, setAssetsLoaded] = useState(false);
 
   useEffect(() => {
     if (!isLoggedIn || !user || !role) {
-      if (!isLoggedIn) setIsDataLoading(false);
+      setAssetsLoaded(false);
+      if (!isLoggedIn) {
+        setAssets([]);
+        setIsDataLoading(false);
+      }
       return;
     }
+
+    // Marcar carga activa al iniciar sesión o cambiar de perfil para evitar falsos "equipo no encontrado"
+    setIsDataLoading(true);
+    setAssetsLoaded(false);
 
     // 0. Purga automática de señales de radio antiguas (Cero Almacenamiento en radio_signals)
     getDocs(collection(db, "radio_signals"))
@@ -169,9 +179,11 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       setAssets(loadedAssets);
+      setAssetsLoaded(true);
       setIsDataLoading(false);
     }, (err) => {
       console.warn("Asset Snapshot Error:", err);
+      setAssetsLoaded(true);
       setIsDataLoading(false);
     });
 
@@ -232,7 +244,8 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       reminders,
       inventory,
       agenda,
-      isDataLoading
+      isDataLoading,
+      assetsLoaded
     }}>
       {children}
     </DataContext.Provider>

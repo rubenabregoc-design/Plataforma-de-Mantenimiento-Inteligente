@@ -113,7 +113,7 @@ async function resolveUserDocs(userId) {
     return [];
 }
 
-async function sendFcmToUser(userId, title, body, data = {}) {
+async function sendFcmToUser(userId, title, body, data = {}, options = {}) {
     try {
         const userDocs = await resolveUserDocs(userId);
         if (userDocs.length === 0) {
@@ -147,6 +147,19 @@ async function sendFcmToUser(userId, title, body, data = {}) {
             }
         }
 
+        const androidNotification = {
+            channelId: 'mantech_alerts',
+            sound: 'default',
+            icon: 'ic_stat_mantech',
+            color: '#5d3cfe',
+            defaultVibrateTimings: true,
+            visibility: 'public',
+            priority: 'max'
+        };
+        if (options?.tag) {
+            androidNotification.tag = sanitizeDocId(options.tag).slice(0, 80);
+        }
+
         const response = await admin.messaging().sendEachForMulticast({
             tokens,
             notification: {
@@ -157,15 +170,7 @@ async function sendFcmToUser(userId, title, body, data = {}) {
             android: {
                 priority: 'high',
                 ttl: 86400 * 1000,
-                notification: {
-                    channelId: 'mantech_alerts',
-                    sound: 'default',
-                    icon: 'ic_stat_mantech',
-                    color: '#5d3cfe',
-                    defaultVibrateTimings: true,
-                    visibility: 'public',
-                    priority: 'max'
-                }
+                notification: androidNotification
             },
             apns: {
                 headers: {
@@ -293,7 +298,7 @@ async function enviarPushConDeduplicacion(dedupId, userId, title, body, data = {
         return false;
     }
 
-    await sendFcmToUser(userId, title, body, data);
+    await sendFcmToUser(userId, title, body, data, { tag: safeId });
     return true;
 }
 
@@ -389,7 +394,7 @@ function buildMaintenanceAlert(assetName, dueDateIso, diasRestantes, allowAnyWit
     return null;
 }
 
-async function processMaintenanceAlertForItem({ assetId, assetName, clientId, dueDate, asset = {}, allowAnyWithinWindow = false }) {
+async function processMaintenanceAlertForItem({ itemKey = '', assetId = '', assetName, clientId, dueDate, asset = {}, allowAnyWithinWindow = false, extraData = {} }) {
     const dueIso = normalizeDateIso(dueDate);
     if (!dueIso || !clientId) return 0;
 
@@ -400,10 +405,11 @@ async function processMaintenanceAlertForItem({ assetId, assetName, clientId, du
     if (!alertInfo) return 0;
 
     const recipients = await getMaintenanceRecipients(clientId, asset);
+    const dedupKey = itemKey || assetId || 'item';
     let sentCount = 0;
 
     for (const targetUid of recipients) {
-        const dedupId = `fcm_maint_${assetId}_${dueIso}_${alertInfo.milestone}_${targetUid}`;
+        const dedupId = `fcm_maint_${dedupKey}_${dueIso}_${alertInfo.milestone}_${targetUid}`;
         const wasSent = await enviarPushConDeduplicacion(
             dedupId,
             targetUid,
@@ -413,7 +419,8 @@ async function processMaintenanceAlertForItem({ assetId, assetName, clientId, du
                 type: 'maintenance',
                 assetId: assetId || '',
                 dueDate: dueIso,
-                daysLeft: String(diasRestantes)
+                daysLeft: String(diasRestantes),
+                ...extraData
             }
         );
 
@@ -954,14 +961,27 @@ export const onNotificationCreated = onDocumentCreated("notifications/{notifId}"
 
 // 5. Monitor Integral de Activos (`assets`): Mantenimientos Programados + Alerta SOS + Inspección Pre-Viaje con Fallas
 export const onAssetMaintenanceSaved = onDocumentWritten("assets/{assetId}", async (event) => {
+    const assetId = event.params.assetId;
     const afterSnap = event.data?.after;
-    if (!afterSnap || !afterSnap.exists) return;
+    const after = afterSnap && afterSnap.exists ? afterSnap.data() : null;
 
-    const after = afterSnap.data();
-    if (!after || after.status === 'deleted' || !after.clientId) return;
+    // Si el equipo fue eliminado física o lógicamente, limpiar sus recordatorios para evitar alertas fantasma
+    if (!after || after.status === 'deleted') {
+        try {
+            await db.collection("reminders").doc(`rem_${assetId}`).delete().catch(() => {});
+            const linkedRems = await db.collection("reminders").where("assetId", "==", assetId).get();
+            if (!linkedRems.empty) {
+                await Promise.allSettled(linkedRems.docs.map(d => d.ref.delete()));
+            }
+        } catch (cleanErr) {
+            warn(`⚠️ Error limpiando reminders de equipo eliminado ${assetId}:`, cleanErr.message);
+        }
+        return;
+    }
+
+    if (!after.clientId) return;
 
     const before = event.data?.before?.exists ? event.data.before.data() : null;
-    const assetId = event.params.assetId;
     const assetName = after.name || 'Activo';
 
     // A) ALERTA SOS / BOTÓN DE PÁNICO EN UNIDAD
@@ -1182,23 +1202,32 @@ export const cronMantechProSmartBot = onSchedule({
             const rem = docSnap.data();
             if (!rem || rem.status === 'completed' || !rem.dueDate || !rem.clientId) continue;
 
+            // Si el recordatorio apunta a un equipo eliminado o inexistente, purgarlo y evitar alertas fantasma
+            if (rem.assetId) {
+                const linkedAsset = assetsMap.get(rem.assetId);
+                if (!linkedAsset || linkedAsset.status === 'deleted') {
+                    docSnap.ref.delete().catch(() => {});
+                    info(`🧹 Reminder huérfano eliminado (${docSnap.id}) para activo inexistente ${rem.assetId}`);
+                    continue;
+                }
+                if (coveredAssetIds.has(rem.assetId)) continue;
+            }
+
             const diasRestantes = diffCalendarDaysFromPanamaToday(rem.dueDate, panamaNow.dateIso);
             if (diasRestantes !== null && diasRestantes <= 7 && rem.status !== 'urgent') {
                 docSnap.ref.update({ status: 'urgent' }).catch(() => {});
             }
 
-            if (rem.assetId && coveredAssetIds.has(rem.assetId)) continue;
-
             const asset = rem.assetId ? (assetsMap.get(rem.assetId) || {}) : {};
-            if (asset.status === 'deleted') continue;
-
             totalAlertsSent += await processMaintenanceAlertForItem({
-                assetId: rem.assetId || docSnap.id,
+                itemKey: rem.assetId || `rem_${docSnap.id}`,
+                assetId: rem.assetId || '',
                 assetName: asset.name || rem.title || 'Mantenimiento',
                 clientId: rem.clientId,
                 dueDate: rem.dueDate,
                 asset,
-                allowAnyWithinWindow: false
+                allowAnyWithinWindow: false,
+                extraData: rem.assetId ? {} : { reminderId: docSnap.id }
             });
         }
 

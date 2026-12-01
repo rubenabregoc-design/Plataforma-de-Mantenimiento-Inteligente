@@ -1,5 +1,6 @@
 import React, { Suspense, useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { getPendingNotificationNavigation, NOTIFICATION_NAV_EVENT } from '../services/pushNotifications';
 import AuthPage from '../pages/AuthPage';
 import DashboardLayout from '../layouts/DashboardLayout';
 import ClientDashboard from '../pages/client/ClientDashboard';
@@ -9,21 +10,30 @@ import DriverDashboard from '../pages/driver/DriverDashboard';
 
 export default function AppRouter(props: any) {
   const { isLoggedIn, role, isAuthResolving } = useAuth();
-  const [minSplashElapsed, setMinSplashElapsed] = useState(false);
+  const [minSplashElapsed, setMinSplashElapsed] = useState(() => Boolean(getPendingNotificationNavigation()));
 
   useEffect(() => {
+    if (minSplashElapsed) return;
+
+    const onNotifOpen = () => setMinSplashElapsed(true);
+    window.addEventListener(NOTIFICATION_NAV_EVENT, onNotifOpen);
+
     const TOTAL_SPLASH_MS = 2500;
     const elapsedSinceLoad = typeof performance !== 'undefined' ? performance.now() : 0;
     const remainingMs = Math.max(0, Math.round(TOTAL_SPLASH_MS - elapsedSinceLoad));
     if (remainingMs === 0) {
       setMinSplashElapsed(true);
+      window.removeEventListener(NOTIFICATION_NAV_EVENT, onNotifOpen);
       return;
     }
     const timer = setTimeout(() => {
       setMinSplashElapsed(true);
     }, remainingMs);
-    return () => clearTimeout(timer);
-  }, []);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener(NOTIFICATION_NAV_EVENT, onNotifOpen);
+    };
+  }, [minSplashElapsed]);
 
   if (isAuthResolving || !minSplashElapsed) {
     return (

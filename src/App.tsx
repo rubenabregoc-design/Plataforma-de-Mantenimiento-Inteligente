@@ -65,7 +65,7 @@ import { useAndroidNative } from './hooks/useAndroidNative';
 
 export default function App() {
   const { user, userData, loggedInName, loggedInEmail, isLoggedIn, subscription, logout, role } = useAuth();
-  const { assets, requests, technicians, agenda, isDataLoading } = useData();
+  const { assets, requests, technicians, agenda, isDataLoading, assetsLoaded } = useData();
   const { modals, activeData, closeModal, openModal, closeAllModals, tabs, setTab, setFocusedAssetId } = useUI();
   const business = useBusinessLogic();
   const gps = useGpsTracking();
@@ -141,14 +141,47 @@ export default function App() {
 
     // 4. Notificación vinculada a un equipo específico (Mantenimiento, SOS, Pre-Viaje)
     if (assetId) {
+      // Esperar SIEMPRE a que termine la primera carga real de activos tras iniciar sesión
+      if (!assetsLoaded || isDataLoading) return;
+
       const targetAsset = assets.find(a => a.id === assetId);
       if (!targetAsset) {
-        if (isDataLoading) return;
-        clearPendingNotificationNavigation();
-        setPendingNotifNav(null);
-        if (role === 'client') setTab('client', 'dashboard');
-        toast("El equipo de esta notificación ya no se encuentra registrado.", { id: 'notif-nav-toast' });
-        return;
+        // Verificación directa en Firestore antes de concluir que el equipo fue eliminado
+        let cancelled = false;
+        getDoc(doc(db, "assets", assetId))
+          .then((snap) => {
+            if (cancelled) return;
+            if (snap.exists() && snap.data()?.status !== 'deleted') {
+              const fetchedAsset = { id: snap.id, ...snap.data() } as any;
+              closeAllModals();
+              if (role === 'client') {
+                setTab('client', 'dashboard');
+                setFocusedAssetId(fetchedAsset.id);
+              } else {
+                openModal('engineeringReport', { asset: fetchedAsset });
+              }
+              toast.success(`Mostrando equipo: ${fetchedAsset.name || 'Equipo'}`, {
+                id: 'notif-nav-toast',
+                icon: '🛠️',
+                duration: 4000
+              });
+            } else {
+              if (role === 'client') setTab('client', 'dashboard');
+              toast("El equipo de esta notificación ya no se encuentra registrado.", { id: 'notif-nav-toast' });
+            }
+          })
+          .catch(() => {
+            if (cancelled) return;
+            if (role === 'client') setTab('client', 'dashboard');
+            toast("El equipo de esta notificación ya no se encuentra registrado.", { id: 'notif-nav-toast' });
+          })
+          .finally(() => {
+            if (!cancelled) {
+              clearPendingNotificationNavigation();
+              setPendingNotifNav(null);
+            }
+          });
+        return () => { cancelled = true; };
       }
 
       closeAllModals();
@@ -196,6 +229,20 @@ export default function App() {
       return;
     }
 
+    // 6b. Recordatorio general sin activo vinculado
+    if (pendingNotifNav.reminderId) {
+      closeAllModals();
+      if (role === 'client') setTab('client', 'dashboard');
+      toast(pendingNotifNav.body || pendingNotifNav.title || 'Recordatorio de mantenimiento', {
+        id: 'notif-nav-toast',
+        icon: '🔔',
+        duration: 5000
+      });
+      clearPendingNotificationNavigation();
+      setPendingNotifNav(null);
+      return;
+    }
+
     // 7. Soporte / Tickets
     if (type === 'support' && role === 'admin') {
       closeAllModals();
@@ -225,7 +272,7 @@ export default function App() {
 
     clearPendingNotificationNavigation();
     setPendingNotifNav(null);
-  }, [pendingNotifNav, isLoggedIn, role, assets, isDataLoading]);
+  }, [pendingNotifNav, isLoggedIn, role, assets, isDataLoading, assetsLoaded]);
 
   useEffect(() => {
     const handleOpenSecurity = () => setManualSecurityModalOpen(true);
@@ -277,13 +324,12 @@ export default function App() {
     };
   }, [isLoggedIn, user]);
 
-  // Respaldo Local Offline en Android/iOS para fechas futuras de mantenimientos y citas
-  // (El motor principal multi-celular corre en Firebase Cloud Functions + FCM)
+  // Limpiar alarmas locales heredadas en Android/iOS para evitar duplicados con FCM
+  // (Las alertas programadas se envían y deduplican centralmente desde Firebase Cloud Functions + FCM)
   useEffect(() => {
     if (!isLoggedIn || !user) return;
-    if (assets.length === 0 && agenda.length === 0) return;
-    syncLocalMaintenanceNotifications(assets, agenda).catch(console.warn);
-  }, [isLoggedIn, user, assets, agenda]);
+    syncLocalMaintenanceNotifications().catch(console.warn);
+  }, [isLoggedIn, user]);
 
   // Motor de Alerta Preventiva en Tiempo Real (deduplicado con Firebase Functions)
   useEffect(() => {

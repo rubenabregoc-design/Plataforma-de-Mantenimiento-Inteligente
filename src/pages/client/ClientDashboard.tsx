@@ -72,14 +72,14 @@ export default function ClientDashboard() {
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         window.clearInterval(scrollInterval);
-      } else if (attempts >= 15) {
+      } else if (attempts >= 35) {
         window.clearInterval(scrollInterval);
       }
-    }, 120);
+    }, 150);
 
     const clearHighlightTimer = window.setTimeout(() => {
       setFocusedAssetId(null);
-    }, 10000);
+    }, 12000);
 
     return () => {
       window.clearInterval(scrollInterval);

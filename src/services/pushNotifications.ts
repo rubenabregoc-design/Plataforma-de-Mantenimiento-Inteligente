@@ -18,11 +18,13 @@ export interface NotificationNavPayload {
   assetId?: string;
   requestId?: string;
   agendaId?: string;
+  reminderId?: string;
   callRoom?: string;
   isVoiceOnly?: boolean;
   type?: string;
   title?: string;
   body?: string;
+  nativeEventId?: string;
   receivedAt?: number;
 }
 
@@ -36,23 +38,66 @@ let webMessageListenerBound = false;
 let currentDeviceToken: string | null = null;
 let permissionFlowPromise: Promise<boolean> | null = null;
 let pendingNavMemory: NotificationNavPayload | null = null;
+let lastDispatchedSignature = '';
+let lastDispatchedAt = 0;
 
-export function dispatchNotificationNavigation(raw: Partial<NotificationNavPayload> | null | undefined): void {
-  if (!raw) return;
-  const rawVoice = (raw as any).isVoiceOnly;
+function normalizeNavPayload(raw: Record<string, any> | null | undefined): NotificationNavPayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawVoice = raw.isVoiceOnly ?? raw.is_voice_only;
+  const cleanStr = (v: unknown) => (v !== undefined && v !== null && String(v).trim() !== '' ? String(v).trim() : undefined);
+
   const payload: NotificationNavPayload = {
-    assetId: raw.assetId ? String(raw.assetId).trim() : undefined,
-    requestId: raw.requestId ? String(raw.requestId).trim() : undefined,
-    agendaId: raw.agendaId ? String(raw.agendaId).trim() : undefined,
-    callRoom: raw.callRoom ? String(raw.callRoom).trim() : undefined,
+    assetId: cleanStr(raw.assetId ?? raw.asset_id),
+    requestId: cleanStr(raw.requestId ?? raw.request_id),
+    agendaId: cleanStr(raw.agendaId ?? raw.agenda_id),
+    reminderId: cleanStr(raw.reminderId ?? raw.reminder_id),
+    callRoom: cleanStr(raw.callRoom ?? raw.call_room),
     isVoiceOnly: rawVoice === true || rawVoice === 'true',
-    type: raw.type ? String(raw.type).trim() : undefined,
+    type: cleanStr(raw.type),
     title: raw.title ? String(raw.title) : undefined,
     body: raw.body ? String(raw.body) : undefined,
+    nativeEventId: cleanStr(raw.nativeEventId),
     receivedAt: Date.now()
   };
 
-  if (!payload.assetId && !payload.requestId && !payload.agendaId && !payload.callRoom && !payload.type) return;
+  if (
+    !payload.assetId &&
+    !payload.requestId &&
+    !payload.agendaId &&
+    !payload.reminderId &&
+    !payload.callRoom &&
+    !payload.type
+  ) {
+    return null;
+  }
+
+  return payload;
+}
+
+export function dispatchNotificationNavigation(raw: Partial<NotificationNavPayload> | Record<string, any> | null | undefined): void {
+  const payload = normalizeNavPayload(raw as Record<string, any>);
+  if (!payload) return;
+
+  // Marcar evento nativo como consumido para evitar reintentos duplicados del puente Android
+  if (payload.nativeEventId) {
+    (window as any).__MANTECH_CONSUMED_NOTIF_ID__ = payload.nativeEventId;
+  }
+
+  // Deduplicar si tanto el puente nativo (MainActivity) como Capacitor disparan por el mismo toque
+  const signature = [
+    payload.type || '',
+    payload.assetId || '',
+    payload.requestId || '',
+    payload.agendaId || '',
+    payload.reminderId || '',
+    payload.callRoom || ''
+  ].join('|');
+  const now = Date.now();
+  if (signature === lastDispatchedSignature && now - lastDispatchedAt < 5000) {
+    return;
+  }
+  lastDispatchedSignature = signature;
+  lastDispatchedAt = now;
 
   pendingNavMemory = payload;
   try {
@@ -64,7 +109,29 @@ export function dispatchNotificationNavigation(raw: Partial<NotificationNavPaylo
   window.dispatchEvent(new CustomEvent(NOTIFICATION_NAV_EVENT, { detail: payload }));
 }
 
+function consumeInitialNativeNotification(): NotificationNavPayload | null {
+  try {
+    const win = window as any;
+    const raw = win.__MANTECH_INITIAL_NOTIF__;
+    if (!raw) return null;
+    delete win.__MANTECH_INITIAL_NOTIF__;
+    const payload = normalizeNavPayload(raw);
+    if (!payload) return null;
+    if (payload.nativeEventId) {
+      win.__MANTECH_CONSUMED_NOTIF_ID__ = payload.nativeEventId;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
 export function getPendingNotificationNavigation(): NotificationNavPayload | null {
+  const fromNative = consumeInitialNativeNotification();
+  if (fromNative) {
+    dispatchNotificationNavigation(fromNative);
+    return pendingNavMemory;
+  }
   if (pendingNavMemory) return pendingNavMemory;
   try {
     const raw = sessionStorage.getItem(PENDING_NAV_STORAGE_KEY);
@@ -100,18 +167,36 @@ export function initNotificationActionListeners(): void {
   if (actionListenersBound) return;
   actionListenersBound = true;
 
+  // 0. Puente directo para intents nativos inyectados por MainActivity.java (cold start y warm start)
+  (window as any).__MANTECH_HANDLE_NATIVE_NOTIF__ = (raw: Record<string, any>) => {
+    try {
+      delete (window as any).__MANTECH_INITIAL_NOTIF__;
+    } catch {
+      // Ignorar
+    }
+    triggerHaptic('light');
+    dispatchNotificationNavigation(raw);
+  };
+
+  const initialNative = consumeInitialNativeNotification();
+  if (initialNative) {
+    dispatchNotificationNavigation(initialNative);
+  }
+
   // 1. Soporte Deep Link por URL (ej. al tocar una notificación Web Push)
   try {
     const params = new URLSearchParams(window.location.search);
     const assetId = params.get('assetId') || undefined;
     const requestId = params.get('requestId') || undefined;
     const agendaId = params.get('agendaId') || undefined;
+    const reminderId = params.get('reminderId') || undefined;
     const type = params.get('notifType') || undefined;
-    if (assetId || requestId || agendaId) {
-      dispatchNotificationNavigation({ assetId, requestId, agendaId, type });
+    if (assetId || requestId || agendaId || reminderId) {
+      dispatchNotificationNavigation({ assetId, requestId, agendaId, reminderId, type });
       params.delete('assetId');
       params.delete('requestId');
       params.delete('agendaId');
+      params.delete('reminderId');
       params.delete('notifType');
       const cleanSearch = params.toString();
       const newUrl = window.location.pathname + (cleanSearch ? `?${cleanSearch}` : '') + window.location.hash;
@@ -127,42 +212,31 @@ export function initNotificationActionListeners(): void {
   PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
     console.log('👆 Usuario abrió notificación Push FCM:', action);
     triggerHaptic('light');
-    const data = (action?.notification?.data || {}) as Record<string, any>;
+    const merged = {
+      ...((action?.notification as any)?.extra || {}),
+      ...(action?.notification?.data || {})
+    } as Record<string, any>;
     dispatchNotificationNavigation({
-      assetId: data.assetId || data.asset_id,
-      requestId: data.requestId || data.request_id,
-      agendaId: data.agendaId || data.agenda_id,
-      callRoom: data.callRoom || data.call_room,
-      isVoiceOnly: data.isVoiceOnly === 'true' || data.isVoiceOnly === true,
-      type: data.type,
-      title: action?.notification?.title || data.title,
-      body: action?.notification?.body || data.body
+      ...merged,
+      title: action?.notification?.title || merged.title,
+      body: action?.notification?.body || merged.body
     });
   }).catch((err) => console.warn('Aviso listener pushNotificationActionPerformed:', err));
 
-  // 3. Toque en Notificación Local (respaldo offline en Android / iOS)
+  // 3. Toque en Notificación Local (compatibilidad con notificaciones locales previas)
   LocalNotifications.addListener('localNotificationActionPerformed', (action) => {
     console.log('👆 Usuario abrió notificación Local:', action);
     triggerHaptic('light');
-    const extra = (action?.notification?.extra || {}) as Record<string, any>;
+    const merged = {
+      ...((action?.notification as any)?.data || {}),
+      ...(action?.notification?.extra || {})
+    } as Record<string, any>;
     dispatchNotificationNavigation({
-      assetId: extra.assetId || extra.asset_id,
-      requestId: extra.requestId || extra.request_id,
-      agendaId: extra.agendaId || extra.agenda_id,
-      type: extra.type,
-      title: action?.notification?.title,
-      body: action?.notification?.body
+      ...merged,
+      title: action?.notification?.title || merged.title,
+      body: action?.notification?.body || merged.body
     });
   }).catch((err) => console.warn('Aviso listener localNotificationActionPerformed:', err));
-}
-
-function hashToManagedId(seed: string): number {
-  let hash = 0;
-  for (let i = 0; i < seed.length; i++) {
-    hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
-  }
-  const span = LOCAL_MAINT_ID_MAX - LOCAL_MAINT_ID_MIN;
-  return LOCAL_MAINT_ID_MIN + (Math.abs(hash) % span);
 }
 
 /**
@@ -419,35 +493,15 @@ export async function unregisterPushToken(userId?: string | null): Promise<void>
   }
 }
 
-function parseLocalDateAtHour(dateIso: string, hour = 8, minute = 0): Date | null {
-  if (!dateIso || typeof dateIso !== 'string') return null;
-  const match = dateIso.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!match) return null;
-  const d = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), hour, minute, 0, 0);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
-function parseAgendaTime(rawTime?: string): { hour: number; minute: number } | null {
-  if (!rawTime || typeof rawTime !== 'string') return null;
-  const match = rawTime.trim().toUpperCase().match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/);
-  if (!match) return null;
-  let hour = Number(match[1]);
-  const minute = Number(match[2]);
-  if (match[3] === 'PM' && hour < 12) hour += 12;
-  if (match[3] === 'AM' && hour === 12) hour = 0;
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
-  return { hour, minute };
-}
-
 /**
- * Respaldo local en Android/iOS para mantenimientos programados y citas de agenda.
- * Programa alarmas reales hacia fechas futuras (7d, 3d, 1d y día 0 a las 8:00 AM)
- * para que funcionen incluso si el celular pierde conexión a internet.
- * Firebase Cloud Messaging sigue siendo el motor principal multi-dispositivo.
+ * Limpia cualquier alarma local heredada (IDs 500000..599999) en Android/iOS.
+ * Todas las alertas programadas de mantenimientos y citas se envían y deduplican
+ * de forma centralizada mediante Firebase Cloud Functions + FCM (con cola TTL de 24h),
+ * evitando notificaciones duplicadas a las 8:00 AM en el teléfono.
  */
 export async function syncLocalMaintenanceNotifications(
-  assets: Asset[],
-  agenda: AgendaEvent[] = []
+  _assets: Asset[] = [],
+  _agenda: AgendaEvent[] = []
 ): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
 
@@ -457,12 +511,6 @@ export async function syncLocalMaintenanceNotifications(
       await permissionFlowPromise.catch(() => false);
     }
 
-    const perm = await LocalNotifications.checkPermissions();
-    if (perm.display !== 'granted') return;
-
-    await ensureAndroidAlertChannel();
-
-    // Limpiar solo las alarmas locales de mantenimiento gestionadas por este sincronizador
     const pending = await LocalNotifications.getPending();
     const toCancel = (pending.notifications || [])
       .filter(n => n.id >= LOCAL_MAINT_ID_MIN && n.id <= LOCAL_MAINT_ID_MAX)
@@ -470,133 +518,9 @@ export async function syncLocalMaintenanceNotifications(
 
     if (toCancel.length > 0) {
       await LocalNotifications.cancel({ notifications: toCancel });
-    }
-
-    const nowMs = Date.now();
-    const candidates: Array<{
-      id: number;
-      title: string;
-      body: string;
-      at: Date;
-      extra: Record<string, string>;
-    }> = [];
-
-    const milestones: Array<{ daysBefore: number; titlePrefix: string; bodyFn: (name: string, dateIso: string) => string }> = [
-      {
-        daysBefore: 7,
-        titlePrefix: '📅 Mantenimiento en 7 días',
-        bodyFn: (name, dateIso) => `Alerta preventiva: ${name} tiene mantenimiento programado el ${dateIso}.`
-      },
-      {
-        daysBefore: 3,
-        titlePrefix: '🚨 Mantenimiento en 3 días',
-        bodyFn: (name, dateIso) => `Faltan 3 días para el mantenimiento programado de ${name} (${dateIso}).`
-      },
-      {
-        daysBefore: 1,
-        titlePrefix: '⚠️ Mantenimiento Mañana',
-        bodyFn: (name, dateIso) => `Mañana (${dateIso}) corresponde el mantenimiento de ${name}.`
-      },
-      {
-        daysBefore: 0,
-        titlePrefix: '🛠️ Mantenimiento Hoy',
-        bodyFn: (name, dateIso) => `Hoy (${dateIso}) se debe realizar el mantenimiento de ${name}.`
-      }
-    ];
-
-    for (const asset of assets) {
-      if (!asset?.nextMaintenanceDate || asset.status === 'deleted') continue;
-      const dueDate = parseLocalDateAtHour(asset.nextMaintenanceDate, 8, 0);
-      if (!dueDate) continue;
-
-      for (const m of milestones) {
-        const triggerAt = new Date(dueDate.getTime() - m.daysBefore * 86400000);
-        if (triggerAt.getTime() > nowMs + 10000) {
-          candidates.push({
-            id: hashToManagedId(`asset_${asset.id}_${asset.nextMaintenanceDate}_d${m.daysBefore}`),
-            title: `${m.titlePrefix}: ${asset.name}`,
-            body: m.bodyFn(asset.name, asset.nextMaintenanceDate),
-            at: triggerAt,
-            extra: {
-              type: 'maintenance',
-              assetId: asset.id,
-              dueDate: asset.nextMaintenanceDate
-            }
-          });
-        }
-      }
-    }
-
-    for (const ev of agenda) {
-      if (!ev?.date || ev.status === 'completed' || ev.status === 'cancelled') continue;
-      const baseMorning = parseLocalDateAtHour(ev.date, 8, 0);
-      const agendaExtra = {
-        type: 'maintenance',
-        agendaId: ev.id,
-        requestId: ev.requestId || '',
-        date: ev.date
-      };
-      if (baseMorning) {
-        const dayBefore = new Date(baseMorning.getTime() - 86400000);
-        if (dayBefore.getTime() > nowMs + 10000) {
-          candidates.push({
-            id: hashToManagedId(`agenda_${ev.id}_${ev.date}_d1`),
-            title: `📅 Cita Mañana: ${ev.title}`,
-            body: `Tienes un mantenimiento agendado mañana (${ev.date}${ev.time ? ` a las ${ev.time}` : ''}).`,
-            at: dayBefore,
-            extra: agendaExtra
-          });
-        }
-        if (baseMorning.getTime() > nowMs + 10000) {
-          candidates.push({
-            id: hashToManagedId(`agenda_${ev.id}_${ev.date}_d0`),
-            title: `🛠️ Cita Hoy: ${ev.title}`,
-            body: `Hoy (${ev.date}${ev.time ? ` a las ${ev.time}` : ''}) tienes programado: ${ev.title}.`,
-            at: baseMorning,
-            extra: agendaExtra
-          });
-        }
-      }
-
-      const parsedTime = parseAgendaTime(ev.time);
-      if (parsedTime) {
-        const exactTime = parseLocalDateAtHour(ev.date, parsedTime.hour, parsedTime.minute);
-        if (exactTime) {
-          const oneHourBefore = new Date(exactTime.getTime() - 60 * 60 * 1000);
-          if (oneHourBefore.getTime() > nowMs + 10000) {
-            candidates.push({
-              id: hashToManagedId(`agenda_${ev.id}_${ev.date}_1h`),
-              title: `⏰ Cita en 1 hora (${ev.time})`,
-              body: `${ev.title} inicia en 1 hora.`,
-              at: oneHourBefore,
-              extra: agendaExtra
-            });
-          }
-        }
-      }
-    }
-
-    // Ordenar cronológicamente y limitar a las 40 más próximas para respetar cuotas de AlarmManager
-    candidates.sort((a, b) => a.at.getTime() - b.at.getTime());
-    const scheduledBatch = candidates.slice(0, 40).map(item => ({
-      id: item.id,
-      title: item.title,
-      body: item.body,
-      channelId: MANTECH_ALERT_CHANNEL_ID,
-      smallIcon: 'ic_stat_mantech',
-      iconColor: '#5d3cfe',
-      extra: item.extra,
-      schedule: {
-        at: item.at,
-        allowWhileIdle: true
-      }
-    }));
-
-    if (scheduledBatch.length > 0) {
-      await LocalNotifications.schedule({ notifications: scheduledBatch });
-      console.log(`⏰ ${scheduledBatch.length} respaldo(s) local(es) de mantenimiento programados en el dispositivo.`);
+      console.log(`🧹 ${toCancel.length} alarma(s) local(es) heredada(s) cancelada(s) para evitar duplicados con FCM.`);
     }
   } catch (err) {
-    console.warn('Aviso sincronizando respaldos locales de mantenimiento:', err);
+    console.warn('Aviso limpiando alarmas locales heredadas:', err);
   }
 }
