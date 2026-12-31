@@ -750,8 +750,24 @@ app.post("/api/diagnose", async (req, res) => {
 });
 
 // Enviar Notificación Push (Celulares & FCM - Multi-dispositivo)
-app.post("/api/push-notification", authenticateToken, async (req, res) => {
+app.post("/api/push-notification", authenticateToken, async (req: any, res) => {
   const { title, body, token, userId, data } = req.body;
+  const requesterUid = req.user?.uid;
+  const requesterEmail = req.user?.email;
+  const isAdminRequester =
+    requesterEmail === 'admin@mantech.com' ||
+    req.user?.role === 'admin' ||
+    req.user?.admin === true;
+
+  // Autorización estricta: solo administradores pueden enviar a tokens arbitrarios u otros usuarios
+  if (!isAdminRequester) {
+    if (token && token !== 'ADMIN_TOKEN_MASTER') {
+      return res.status(403).json({ error: "No autorizado para enviar notificaciones a un token arbitrario." });
+    }
+    if (userId && userId !== requesterUid && userId !== 'admin@mantech.com') {
+      return res.status(403).json({ error: "No autorizado para enviar notificaciones a otro usuario." });
+    }
+  }
   const collectTokensFromUser = (u: any): string[] => {
     if (!u || typeof u !== 'object') return [];
     const set = new Set<string>();
@@ -767,34 +783,36 @@ app.post("/api/push-notification", authenticateToken, async (req, res) => {
   };
 
   try {
-    const tokenSet = new Set<string>();
+    const tokenOwnerMap = new Map<string, FirebaseFirestore.DocumentSnapshot>();
+    const addUserTokens = (uDoc: FirebaseFirestore.DocumentSnapshot) => {
+      collectTokensFromUser(uDoc.data()).forEach((t) => {
+        if (!tokenOwnerMap.has(t)) tokenOwnerMap.set(t, uDoc);
+      });
+    };
+
+    const rawTokens: string[] = [];
     if (token && token !== 'ADMIN_TOKEN_MASTER') {
-      tokenSet.add(token);
-    } else if (userId) {
+      rawTokens.push(String(token).trim());
+    } else if (userId && userId !== 'admin@mantech.com') {
       const userDoc = await db.collection("users").doc(userId).get();
       if (userDoc.exists) {
-        collectTokensFromUser(userDoc.data()).forEach(t => tokenSet.add(t));
+        addUserTokens(userDoc);
       }
     } else {
-      // Si el token es ADMIN_TOKEN_MASTER o no se especifica, buscar usuarios administradores
       const adminSnaps = await db.collection("users")
         .where("role", "==", "admin")
         .get();
-      adminSnaps.forEach(doc => {
-        collectTokensFromUser(doc.data()).forEach(t => tokenSet.add(t));
-      });
+      adminSnaps.forEach(addUserTokens);
 
-      if (tokenSet.size === 0) {
+      if (tokenOwnerMap.size === 0) {
         const adminEmailSnap = await db.collection("users")
           .where("email", "==", "admin@mantech.com")
           .get();
-        adminEmailSnap.forEach(doc => {
-          collectTokensFromUser(doc.data()).forEach(t => tokenSet.add(t));
-        });
+        adminEmailSnap.forEach(addUserTokens);
       }
     }
 
-    const tokensToSend = Array.from(tokenSet);
+    const tokensToSend = Array.from(new Set([...rawTokens, ...tokenOwnerMap.keys()]));
     if (tokensToSend.length === 0) {
       console.log("ℹ️ [PUSH] No se encontraron tokens activos para enviar.");
       return res.status(200).json({ success: true, message: "No active push tokens found" });
@@ -826,8 +844,48 @@ app.post("/api/push-notification", authenticateToken, async (req, res) => {
       apns: {
         headers: { 'apns-priority': '10' },
         payload: { aps: { sound: 'default', badge: 1 } }
+      },
+      webpush: {
+        headers: { Urgency: 'high' },
+        notification: {
+          title: title || 'Alerta MantechPro',
+          body: body || '',
+          icon: '/app-icon.png',
+          badge: '/app-icon.png'
+        }
       }
     });
+
+    // Limpiar automáticamente tokens vencidos o desinstalados
+    const invalidCodes = new Set([
+      'messaging/registration-token-not-registered',
+      'messaging/invalid-registration-token',
+      'messaging/invalid-argument'
+    ]);
+    const cleanupPromises: Promise<any>[] = [];
+    response.responses.forEach((resp, idx) => {
+      if (!resp.success && resp.error) {
+        const badToken = tokensToSend[idx];
+        const code = resp.error.code || '';
+        if (invalidCodes.has(code)) {
+          const ownerDoc = tokenOwnerMap.get(badToken);
+          if (ownerDoc) {
+            const ownerData = ownerDoc.data() || {};
+            const patch: Record<string, any> = {
+              pushTokens: admin.firestore.FieldValue.arrayRemove(badToken)
+            };
+            if (ownerData.pushToken === badToken) patch.pushToken = admin.firestore.FieldValue.delete();
+            if (ownerData.androidPushToken === badToken) patch.androidPushToken = admin.firestore.FieldValue.delete();
+            if (ownerData.iosPushToken === badToken) patch.iosPushToken = admin.firestore.FieldValue.delete();
+            if (ownerData.webPushToken === badToken) patch.webPushToken = admin.firestore.FieldValue.delete();
+            cleanupPromises.push(ownerDoc.ref.update(patch).catch(() => {}));
+          }
+        }
+      }
+    });
+    if (cleanupPromises.length > 0) {
+      await Promise.allSettled(cleanupPromises);
+    }
 
     console.log(`📲 [PUSH] Notificación enviada: ${response.successCount}/${tokensToSend.length} dispositivo(s).`);
     res.json({ success: true, count: response.successCount, total: tokensToSend.length });

@@ -16,16 +16,18 @@ firebase.initializeApp({
 const messaging = firebase.messaging();
 
 // Manejo de mensajes en segundo plano (app cerrada o minimizada)
+// Nota: cuando el payload incluye `notification`, el SDK de FCM ya muestra la notificación automáticamente;
+// solo llamamos a `showNotification` manualmente si llega un mensaje solo de datos (data-only) para evitar duplicados.
 messaging.onBackgroundMessage((payload) => {
   console.log('[firebase-messaging-sw.js] Notificación en segundo plano recibida:', payload);
+  if (payload?.notification) return;
 
-  const { title, body, icon } = payload.notification || {};
-
-  self.registration.showNotification(title || 'MantechPro', {
-    body: body || 'Tienes una nueva notificación.',
-    icon: icon || '/logo.svg',
-    badge: '/logo.svg',
-    data: payload.data || {}
+  const data = payload?.data || {};
+  self.registration.showNotification(data.title || 'MantechPro', {
+    body: data.body || 'Tienes una nueva notificación.',
+    icon: data.icon || '/app-icon.png',
+    badge: '/app-icon.png',
+    data
   });
 });
 

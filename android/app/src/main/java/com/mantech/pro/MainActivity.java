@@ -157,7 +157,7 @@ public class MainActivity extends BridgeActivity {
                 "})();";
 
             final Handler mainHandler = new Handler(Looper.getMainLooper());
-            final long[] retryDelaysMs = new long[] { 400L, 1400L, 2800L, 4800L, 7500L };
+            final long[] retryDelaysMs = new long[] { 400L, 1400L, 2800L, 4800L, 7500L, 11000L, 15000L };
             for (final long delay : retryDelaysMs) {
                 mainHandler.postDelayed(() -> {
                     try {

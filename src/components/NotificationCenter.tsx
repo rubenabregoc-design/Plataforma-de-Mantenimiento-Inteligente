@@ -10,7 +10,9 @@ import {
   CheckCheck
 } from 'lucide-react';
 import { db } from '../firebase';
-import { collection, query, where, orderBy, onSnapshot, doc, updateDoc, deleteDoc, writeBatch, addDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, query, where, orderBy, onSnapshot, doc, getDoc, updateDoc, deleteDoc, writeBatch, addDoc, serverTimestamp } from 'firebase/firestore';
+import { Capacitor } from '@capacitor/core';
+import { PushNotifications } from '@capacitor/push-notifications';
 import { useAuth } from '../context/AuthContext';
 import { useData } from '../context/DataContext';
 import { registerPushToken, dispatchNotificationNavigation } from '../services/pushNotifications';
@@ -20,7 +22,7 @@ interface Notification {
   id: string;
   title: string;
   body: string;
-  type: 'maintenance' | 'system' | 'billing';
+  type: 'maintenance' | 'system' | 'billing' | 'chat' | 'sos' | 'request' | 'quote' | 'bidding' | 'call' | 'fleet_chat' | 'support';
   createdAt: any;
   read: boolean;
   metadata?: {
@@ -48,7 +50,36 @@ export default function NotificationCenter({ userId, onClose }: NotificationCent
     if (!userId || testingPush) return;
     setTestingPush(true);
     try {
-      await registerPushToken(userId).catch(() => {});
+      // 1. Verificar permiso real antes de enviar
+      if (Capacitor.isNativePlatform()) {
+        const perm = await PushNotifications.checkPermissions().catch(() => null);
+        if (perm && perm.receive === 'denied') {
+          toast.error("Permiso de notificaciones denegado. Actívalo en los ajustes de Android/iOS.", { id: 'test-push-toast', duration: 6000 });
+          return;
+        }
+      } else if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'denied') {
+        toast.error("Notificaciones bloqueadas en el navegador. Habilítalas en la configuración del sitio.", { id: 'test-push-toast', duration: 6000 });
+        return;
+      }
+
+      // 2. Intentar registrar/actualizar el token de este dispositivo
+      await registerPushToken(userId).catch((err) => {
+        console.warn("No se pudo registrar el token push:", err);
+      });
+
+      // 3. Comprobar si existe al menos un token push registrado en Firestore
+      const userSnap = await getDoc(doc(db, "users", userId)).catch(() => null);
+      const uData = userSnap?.exists() ? userSnap.data() : null;
+      const hasToken = Boolean(
+        uData && (
+          (Array.isArray(uData.pushTokens) && uData.pushTokens.some((t: any) => typeof t === 'string' && t.trim().length > 20)) ||
+          (typeof uData.androidPushToken === 'string' && uData.androidPushToken.trim().length > 20) ||
+          (typeof uData.iosPushToken === 'string' && uData.iosPushToken.trim().length > 20) ||
+          (typeof uData.webPushToken === 'string' && uData.webPushToken.trim().length > 20) ||
+          (typeof uData.pushToken === 'string' && uData.pushToken.trim().length > 20)
+        )
+      );
+
       const firstAsset = assets[0];
       await addDoc(collection(db, "notifications"), {
         userId,
@@ -64,7 +95,12 @@ export default function NotificationCenter({ userId, onClose }: NotificationCent
         createdAt: serverTimestamp(),
         read: false
       });
-      toast.success("Alerta de prueba enviada vía Firebase.", { id: 'test-push-toast' });
+
+      if (hasToken) {
+        toast.success("Alerta de prueba enviada vía Firebase.", { id: 'test-push-toast' });
+      } else {
+        toast("Guardada en el Centro de Alertas, pero no se encontró un token push activo para este usuario.", { id: 'test-push-toast', icon: '⚠️', duration: 6000 });
+      }
     } catch (err) {
       console.error("Error enviando prueba push:", err);
       toast.error("No se pudo enviar la prueba push.", { id: 'test-push-toast' });

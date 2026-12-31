@@ -333,9 +333,17 @@ service cloud.firestore {
     }
 
     function isValidNotification(data) {
-      return isValidString(data.title, 1, 200) &&
-             isValidString(data.body, 1, 1000) &&
-             (!('read' in data) || data.read is bool);
+      return ('userId' in data) && isValidString(data.userId, 1, 150) &&
+             ('title' in data) && isValidString(data.title, 1, 200) &&
+             ('body' in data) && isValidString(data.body, 1, 1000) &&
+             (!('read' in data) || data.read is bool) &&
+             (!('type' in data) || data.type in [
+               'maintenance', 'system', 'billing', 'chat', 'sos',
+               'request', 'quote', 'bidding', 'call', 'fleet_chat', 'support'
+             ]) &&
+             (!('metadata' in data) || data.metadata == null || (data.metadata is map && data.metadata.size() <= 30)) &&
+             (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp || isValidString(data.createdAt, 1, 60)) &&
+             isValidOptionalString(data, 'email', 3, 150);
     }
 
     function isValidSupportTicket(data) {
@@ -450,8 +458,39 @@ service cloud.firestore {
       );
 
       allow update: if isSignedIn() && (
-        isAdmin() ||
-        isValidTechnician(request.resource.data)
+        (
+          isAdmin() &&
+          isValidTechnician(request.resource.data)
+        ) ||
+        (
+          resource.data.userId == request.auth.uid &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['userId', 'plan', 'isVerified']) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['wallet']) ||
+            (
+              'wallet' in resource.data &&
+              resource.data.wallet is map &&
+              request.resource.data.wallet is map &&
+              request.resource.data.wallet.diff(resource.data.wallet).affectedKeys().hasOnly([
+                'bankName', 'accountType', 'accountNumber', 'ownerName', 'yappyNumber'
+              ])
+            ) ||
+            (
+              !('wallet' in resource.data) &&
+              request.resource.data.wallet is map &&
+              request.resource.data.wallet.keys().hasOnly([
+                'bankName', 'accountType', 'accountNumber', 'ownerName', 'yappyNumber'
+              ])
+            )
+          ) &&
+          isValidTechnician(request.resource.data)
+        ) ||
+        (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'completedJobs', 'reviewCount', 'rating', 'loyaltyPoints'
+          ]) &&
+          isValidTechnician(request.resource.data)
+        )
       );
 
       allow delete: if isAdmin();
@@ -657,13 +696,33 @@ service cloud.firestore {
         (resource.data.email != null && resource.data.email == request.auth.token.email)
       );
 
-      allow create: if isSignedIn() && isValidNotification(request.resource.data);
+      allow create: if isSignedIn() &&
+                    (
+                      isAdmin() ||
+                      request.resource.data.userId == request.auth.uid ||
+                      request.resource.data.userId == 'admin@mantech.com'
+                    ) &&
+                    isValidNotification(request.resource.data) &&
+                    request.resource.data.keys().hasOnly([
+                      'userId', 'title', 'body', 'read', 'type', 'metadata', 'createdAt', 'email'
+                    ]) &&
+                    (!('read' in request.resource.data) || request.resource.data.read == false);
 
       allow update: if isSignedIn() && (
-        isAdmin() ||
-        resource.data.userId == request.auth.uid ||
-        resource.data.userId == request.auth.token.email ||
-        (resource.data.email != null && resource.data.email == request.auth.token.email)
+        (
+          isAdmin() &&
+          isValidNotification(request.resource.data) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pushSent', 'pushSentAt'])
+        ) ||
+        (
+          (
+            resource.data.userId == request.auth.uid ||
+            resource.data.userId == request.auth.token.email ||
+            (resource.data.email != null && resource.data.email == request.auth.token.email)
+          ) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) &&
+          request.resource.data.read is bool
+        )
       );
 
       allow delete: if isSignedIn() && (

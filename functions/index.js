@@ -194,8 +194,8 @@ async function sendFcmToUser(userId, title, body, data = {}, options = {}) {
                 notification: {
                     title: String(title || 'MantechPro'),
                     body: String(body || ''),
-                    icon: '/logo.svg',
-                    badge: '/logo.svg'
+                    icon: '/app-icon.png',
+                    badge: '/app-icon.png'
                 }
             }
         });
@@ -516,7 +516,7 @@ export const onUserUpdated = onDocumentUpdated("users/{userId}", async (event) =
 
     if (planJustActivated) {
         const planLabel = String(nextSub.planId).replace('plan-', '').toUpperCase();
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_1`, 
             userId,
             `🎉 Plan ${planLabel} Activado`,
             `Tu suscripción MantechPro ${planLabel} ha sido aprobada y todos tus beneficios ya están disponibles.`,
@@ -526,11 +526,31 @@ export const onUserUpdated = onDocumentUpdated("users/{userId}", async (event) =
 
     // B) Verificación Mantech ID completada
     if (!before.mantechId?.aiVerified && after.mantechId?.aiVerified === true) {
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_2`, 
             userId,
             `✅ Identidad Mantech ID Verificada`,
             `Tu identidad ha sido validada correctamente. Ya cuentas con sello verificado en MantechPro.`,
             { type: 'system' }
+        );
+    }
+});
+
+// 1c. Cambios de verificación de técnico (`technicians.isVerified`)
+export const onTechnicianUpdated = onDocumentUpdated("technicians/{techId}", async (event) => {
+    const before = event.data?.before?.data();
+    const after = event.data?.after?.data();
+    if (!before || !after || !after.userId) return;
+
+    if (before.isVerified !== after.isVerified) {
+        const isVerified = after.isVerified === true;
+        await enviarPushConDeduplicacion(
+            `fcm_tech_verify_${event.id}`,
+            after.userId,
+            isVerified ? "✅ Perfil Verificado" : "⚠️ Verificación Suspendida",
+            isVerified
+                ? "¡Felicidades! Tu cuenta ha sido validada por el Centro de Control. Ya puedes recibir contratos de alta ingeniería."
+                : "Tu verificación ha sido removida por auditoría administrativa. Contacta a soporte.",
+            { type: 'system', techId: event.params.techId }
         );
     }
 });
@@ -546,7 +566,8 @@ export const onRequestCreated = onDocumentCreated("requests/{requestId}", async 
     // A) Solicitud directa a un técnico específico
     if (req.techUserId && req.status === 'pending') {
         const dateHint = req.scheduledDate ? ` para el ${req.scheduledDate}${req.scheduledTime ? ` (${req.scheduledTime})` : ''}` : '';
-        await enviarPush(
+        await enviarPushConDeduplicacion(
+            `fcm_req_new_${event.id}_${req.techUserId}`,
             req.techUserId,
             `📩 Nueva Solicitud: ${assetName}`,
             `${clientName} solicita cotización para ${assetName}${dateHint}.`,
@@ -555,7 +576,7 @@ export const onRequestCreated = onDocumentCreated("requests/{requestId}", async 
         return;
     }
 
-    // B) Subasta Abierta (`open_bidding`) -> notificar a técnicos de la categoría o activos
+    // B) Subasta Abierta (`open_bidding`) -> filtrar por categoría directamente en Firestore
     if (req.status === 'open_bidding' || req.isPublic === true) {
         try {
             let assetType = '';
@@ -579,22 +600,29 @@ export const onRequestCreated = onDocumentCreated("requests/{requestId}", async 
                 garden: ['jardineria'],
                 security_system: ['domotica', 'electricista', 'informatico']
             };
-            const preferredCats = typeToCategories[assetType] || [];
+            const preferredCats = (typeToCategories[assetType] || []).slice(0, 10);
 
-            const techsSnap = await db.collection("technicians").limit(60).get();
-            const matchedUids = new Set();
-            const fallbackUids = new Set();
+            const targetUids = new Set();
+            if (preferredCats.length > 0) {
+                const matchedSnap = await db.collection("technicians")
+                    .where("category", "in", preferredCats)
+                    .limit(100)
+                    .get();
+                matchedSnap.forEach(docSnap => {
+                    const t = docSnap.data() || {};
+                    if (t.userId && t.userId !== req.clientId) targetUids.add(t.userId);
+                });
+            }
 
-            techsSnap.forEach(docSnap => {
-                const t = docSnap.data() || {};
-                if (!t.userId || t.userId === req.clientId) return;
-                fallbackUids.add(t.userId);
-                if (preferredCats.length === 0 || preferredCats.includes(t.category)) {
-                    matchedUids.add(t.userId);
-                }
-            });
+            if (targetUids.size === 0) {
+                const fallbackSnap = await db.collection("technicians").limit(100).get();
+                fallbackSnap.forEach(docSnap => {
+                    const t = docSnap.data() || {};
+                    if (t.userId && t.userId !== req.clientId) targetUids.add(t.userId);
+                });
+            }
 
-            const targets = Array.from(matchedUids.size > 0 ? matchedUids : fallbackUids).slice(0, 25);
+            const targets = Array.from(targetUids).slice(0, 50);
             for (const techUid of targets) {
                 await enviarPushConDeduplicacion(
                     `fcm_bid_open_${requestId}_${techUid}`,
@@ -623,7 +651,7 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
     // 1. Cotización enviada por técnico (`quoted`) -> avisar al cliente
     if (before.status !== 'quoted' && after.status === 'quoted' && after.clientId) {
         const priceTxt = after.price ? ` de B/. ${Number(after.price).toFixed(2)}` : '';
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_3`, 
             after.clientId,
             `💰 Nueva Cotización: ${assetName}`,
             `${after.techName || 'Un especialista'} envió una propuesta${priceTxt} para ${assetName}.`,
@@ -633,7 +661,7 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
 
     // 2. Pago verificado / Agendado (`accepted`) -> avisar al técnico + email
     if (before.status !== 'accepted' && after.status === 'accepted' && after.techUserId) {
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_4`, 
             after.techUserId,
             "✅ Pago Verificado",
             `El pago para ${assetName} ha sido verificado. Puedes iniciar el servicio según la agenda.`,
@@ -654,7 +682,7 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
 
     // 3. Técnico en camino / servicio en ejecución (`executing`) -> avisar al cliente
     if (before.status !== 'executing' && after.status === 'executing' && after.clientId) {
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_5`, 
             after.clientId,
             `🚗 Técnico en Camino: ${assetName}`,
             `${after.techName || 'Tu especialista'} ya está en ruta / ejecutando el mantenimiento de ${assetName}.`,
@@ -668,16 +696,16 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
             ? `Arbitraje resuelto: reembolso aprobado para el servicio de ${assetName}.`
             : `La orden de servicio para ${assetName} ha sido cancelada.`;
         if (after.techUserId) {
-            await enviarPush(after.techUserId, `❌ Orden Cancelada: ${assetName}`, bodyTxt, { type: 'request', requestId, assetId });
+            await enviarPushConDeduplicacion(`fcm_evt_${event.id}_6`, after.techUserId, `❌ Orden Cancelada: ${assetName}`, bodyTxt, { type: 'request', requestId, assetId });
         }
         if (after.clientId && after.arbitrationResult === 'refunded') {
-            await enviarPush(after.clientId, `💳 Reembolso Aprobado: ${assetName}`, bodyTxt, { type: 'billing', requestId, assetId });
+            await enviarPushConDeduplicacion(`fcm_evt_${event.id}_7`, after.clientId, `💳 Reembolso Aprobado: ${assetName}`, bodyTxt, { type: 'billing', requestId, assetId });
         }
     }
 
     // 5. Cotización rechazada (`rejected`) -> avisar al técnico
     if (before.status !== 'rejected' && after.status === 'rejected' && after.techUserId) {
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_8`, 
             after.techUserId,
             `🚫 Cotización Rechazada: ${assetName}`,
             `El cliente rechazó el presupuesto para ${assetName}${after.rejectionReason ? `. Motivo: ${after.rejectionReason}` : ''}.`,
@@ -687,7 +715,7 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
 
     // 6. Orden en disputa (`disputed`) -> avisar al técnico
     if (before.status !== 'disputed' && after.status === 'disputed' && after.techUserId) {
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_9`, 
             after.techUserId,
             `⚠️ Revisión Administrativa: ${assetName}`,
             `${after.issueDescription || 'Se reportó una incidencia en esta orden. El Centro de Control revisará el caso.'}`,
@@ -700,7 +728,7 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
     const nextBidsLen = Array.isArray(after.bids) ? after.bids.length : 0;
     if (nextBidsLen > prevBidsLen && after.clientId) {
         const latestBid = after.bids[nextBidsLen - 1] || {};
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_10`, 
             after.clientId,
             `🏷️ Nueva Oferta Recibida: ${assetName}`,
             `${latestBid.techName || 'Un técnico'} ofertó B/. ${Number(latestBid.price || 0).toFixed(2)} para ${assetName}.`,
@@ -711,7 +739,7 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
     // 8. Respuesta del cliente a imprevisto o ajuste de precio -> avisar al técnico
     if (before.unforeseenProposal?.status !== after.unforeseenProposal?.status && after.unforeseenProposal?.status && after.techUserId) {
         const accepted = after.unforeseenProposal.status === 'accepted';
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_11`, 
             after.techUserId,
             accepted ? `✅ Imprevisto Aprobado: ${assetName}` : `❌ Imprevisto Rechazado: ${assetName}`,
             accepted
@@ -723,7 +751,7 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
 
     if (before.priceAdjustment?.status !== after.priceAdjustment?.status && after.priceAdjustment?.status && after.techUserId) {
         const accepted = after.priceAdjustment.status === 'accepted';
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_12`, 
             after.techUserId,
             accepted ? `✅ Ajuste de Precio Aceptado` : `❌ Ajuste de Precio Rechazado`,
             accepted
@@ -733,11 +761,53 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
         );
     }
 
+    // 9. Calificación recibida y Garantía activada (`rating` o `warrantyClaim`)
+    const justRated = (before.rating == null && after.rating != null) || (before.status !== 'rated' && after.status === 'rated');
+    if (justRated && after.techUserId) {
+        const ratingNum = Number(after.rating || 5);
+        await enviarPushConDeduplicacion(
+            `fcm_rated_${requestId}_${after.techUserId}`,
+            after.techUserId,
+            `⭐ Nueva Calificación (${ratingNum}/5)`,
+            `El cliente firmó conformidad para ${assetName} y activó la garantía de 30 días. Los fondos de tu servicio se están acreditando a tu billetera.`,
+            { type: 'system', requestId, assetId }
+        );
+    }
+
+    const prevWarrantyActive = before.warrantyClaim?.active === true;
+    const nextWarrantyActive = after.warrantyClaim?.active === true;
+    if (!prevWarrantyActive && nextWarrantyActive) {
+        const reason = after.warrantyClaim?.reason || 'Falla reportada';
+        if (after.techUserId) {
+            await enviarPushConDeduplicacion(
+                `fcm_warranty_claim_${requestId}_${after.warrantyClaim?.claimedAt || event.id}_${after.techUserId}`,
+                after.techUserId,
+                "🛡️ ORDEN DE GARANTÍA: RETRABAJO SIN COSTO",
+                `El cliente ${after.clientName || 'Cliente'} activó la Garantía Mantech Protection en "${assetName}". Falla reportada: "${reason}". Debes coordinar visita de revisión correctiva sin costo de mano de obra (SLA 24h).`,
+                { type: 'system', requestId, assetId }
+            );
+        }
+    }
+
+    const prevWarrantyStatus = before.warrantyClaim?.status;
+    const nextWarrantyStatus = after.warrantyClaim?.status;
+    if (prevWarrantyStatus !== nextWarrantyStatus && (nextWarrantyStatus === 'in_rework' || nextWarrantyStatus === 'resolved') && after.clientId) {
+        await enviarPushConDeduplicacion(
+            `fcm_warranty_status_${requestId}_${nextWarrantyStatus}_${after.clientId}`,
+            after.clientId,
+            nextWarrantyStatus === 'in_rework' ? "🛠️ Técnico en Camino por Garantía" : "✅ Garantía Posservicio Concluida",
+            nextWarrantyStatus === 'in_rework'
+                ? `El especialista ${after.techName || 'Especialista'} confirmó la orden de retrabajo sin costo para ${assetName} y coordinará la atención.`
+                : `El especialista ${after.techName || 'Especialista'} certificó la resolución del retrabajo por garantía en ${assetName}.`,
+            { type: 'system', requestId, assetId }
+        );
+    }
+
     // 9a. Trabajo concluido por el técnico (`completed`) -> email + push cliente para firma + liberar cola FIFO
     if (before.status !== 'completed' && after.status === 'completed') {
         const { techId, clientId } = after;
 
-        await enviarPush(
+        await enviarPushConDeduplicacion(`fcm_evt_${event.id}_13`, 
             clientId,
             `🛠️ Servicio Finalizado: ${assetName}`,
             `El técnico ${after.techName || 'Especialista MantechPro'} completó el mantenimiento de ${assetName}. Firma de conformidad para activar tu garantía de 30 días.`,
@@ -773,7 +843,7 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
                     notifiedAt: admin.firestore.FieldValue.serverTimestamp()
                 });
 
-                await enviarPush(
+                await enviarPushConDeduplicacion(`fcm_evt_${event.id}_14`, 
                     nextData.clientId,
                     "🚛 ¡CUPO LIBERADO!",
                     `El técnico ${after.techName} ya está disponible. Su solicitud para ${nextData.assetName} ha subido al primer lugar.`,
@@ -833,7 +903,7 @@ export const onJobCompleted = onDocumentUpdated("requests/{requestId}", async (e
             });
 
             if (settledEarnings !== null && techUserId) {
-                await enviarPush(
+                await enviarPushConDeduplicacion(`fcm_evt_${event.id}_15`, 
                     techUserId,
                     "💰 Fondos Liberados",
                     `Se han acreditado $${settledEarnings.toFixed(2)} a tu billetera por ${assetName}.`,
@@ -910,7 +980,8 @@ export const onNewMessage = onDocumentCreated("messages/{messageId}", async (eve
             const callTitle = isVoiceOnly
                 ? `📞 Llamada entrante de ${senderName || 'MantechPro'}`
                 : `📹 Videollamada entrante de ${senderName || 'MantechPro'}`;
-            await enviarPush(
+            await enviarPushConDeduplicacion(
+                `fcm_call_${messageId}_${targetUserId}`,
                 targetUserId,
                 callTitle,
                 `Toca para abrir MantechPro y unirte a la llamada sobre ${req.assetName || 'tu orden'}.`,
@@ -925,7 +996,8 @@ export const onNewMessage = onDocumentCreated("messages/{messageId}", async (eve
             return;
         }
 
-        await enviarPush(
+        await enviarPushConDeduplicacion(
+            `fcm_chat_${messageId}_${targetUserId}`,
             targetUserId,
             `💬 Nuevo mensaje de ${senderName || 'MantechPro'}`,
             text || 'Tienes un nuevo mensaje.',
@@ -1146,7 +1218,8 @@ export const cleanupExpiredQuotes = onSchedule("every 1 hours", async () => {
                 expiredAt: admin.firestore.FieldValue.serverTimestamp()
             });
 
-            await enviarPush(
+            await enviarPushConDeduplicacion(
+                `fcm_quote_exp_${docSnap.id}_${data.clientId}`,
                 data.clientId,
                 "⚠️ Cita Expirada",
                 `El tiempo de pago para el servicio de ${data.assetName} ha vencido. El cupo ha sido liberado.`,

@@ -51,12 +51,8 @@ export function useBusinessLogic() {
 
   const notifyAdmin = async (title: string, body: string) => {
     try {
-      // 1. Notificación en Tiempo Real (Push vía FCM / Backend)
-      await api.post('/api/push-notification', {
-        title,
-        body
-      });
-      // 2. Registro en Firestore para Historial del Admin
+      // Registro único en Firestore: dispara Cloud Function `onNotificationCreated`
+      // que envía un solo Push FCM al administrador (evita duplicados y fallos por CORS/API).
       await addDoc(collection(db, "notifications"), {
         userId: 'admin@mantech.com',
         title,
@@ -70,9 +66,23 @@ export function useBusinessLogic() {
 
   const handleSendTestPush = async () => {
     try {
+      let hasRegisteredToken = false;
       if (user?.uid) {
         // Re-asegurar que este dispositivo esté registrado en Firebase FCM
         await registerPushToken(user.uid).catch(() => {});
+
+        // Verificar si existe al menos un token push registrado en Firestore
+        const userSnap = await getDoc(doc(db, "users", user.uid)).catch(() => null);
+        const uData = userSnap?.exists() ? userSnap.data() : null;
+        hasRegisteredToken = Boolean(
+          uData && (
+            (Array.isArray(uData.pushTokens) && uData.pushTokens.some((t: any) => typeof t === 'string' && t.trim().length > 20)) ||
+            (typeof uData.androidPushToken === 'string' && uData.androidPushToken.trim().length > 20) ||
+            (typeof uData.iosPushToken === 'string' && uData.iosPushToken.trim().length > 20) ||
+            (typeof uData.webPushToken === 'string' && uData.webPushToken.trim().length > 20) ||
+            (typeof uData.pushToken === 'string' && uData.pushToken.trim().length > 20)
+          )
+        );
 
         // 1. Prueba REAL vía Firebase Cloud Messaging (dispara Cloud Function onNotificationCreated -> todos tus celulares)
         await addDoc(collection(db, "notifications"), {
@@ -106,7 +116,11 @@ export function useBusinessLogic() {
         }
       }
 
-      toast.success("Prueba Firebase FCM enviada. Revisa la barra de notificaciones de tu celular.");
+      if (hasRegisteredToken) {
+        toast.success("Prueba Firebase FCM enviada. Revisa la barra de notificaciones de tu celular.");
+      } else {
+        toast("Alerta guardada en bandeja, pero no hay token push registrado aún. Activa los permisos de notificación en este dispositivo.", { icon: '⚠️', duration: 6000 });
+      }
     } catch (e) {
       console.error(e);
       toast.error("Fallo al enviar la notificación de prueba.");
@@ -234,17 +248,7 @@ export function useBusinessLogic() {
         status: 'pending', createdAt: serverTimestamp()
       });
 
-      // Notificar al Técnico
-      await addDoc(collection(db, "notifications"), {
-        userId: req.techUserId,
-        title: `✅ Depósito Recibido (${method.toUpperCase()})`,
-        body: `El cliente ha pagado B/. ${amountToPay} (Ref #${generatedRef}). Cita confirmada automáticamente.`,
-        type: 'billing',
-        createdAt: serverTimestamp(),
-        read: false
-      });
-
-      // Notificar al Cliente
+      // Notificar al Cliente (el técnico es notificado automáticamente por la Cloud Function `onJobCompleted`)
       await addDoc(collection(db, "notifications"), {
         userId: user!.uid,
         title: `🎉 Pago Confirmado Automáticamente`,
@@ -318,29 +322,7 @@ export function useBusinessLogic() {
             rating: Number(nRating.toFixed(1)),
             loyaltyPoints: newPoints
           });
-
-          if (req.techUserId) {
-            await addDoc(collection(db, "notifications"), {
-              userId: req.techUserId,
-              title: `⭐ Nueva Calificación (${ratingVal}/5)`,
-              body: `El cliente firmó conformidad para ${req.assetName} y activó la garantía de 30 días. Los fondos de tu servicio se están acreditando a tu billetera.`,
-              type: 'system',
-              createdAt: serverTimestamp(),
-              read: false
-            });
-          }
-
-          // Notificar al Técnico sobre los puntos
-          if (pointsEarned > 0 && req.techUserId) {
-            await addDoc(collection(db, "notifications"), {
-              userId: req.techUserId,
-              title: "🌟 Puntos Mantech Ganados",
-              body: `Has ganado ${pointsEarned} puntos por completar el servicio de ${req.assetName}.`,
-              type: 'system',
-              createdAt: serverTimestamp(),
-              read: false
-            });
-          }
+          // La notificación push al técnico por calificación y garantía se dispara desde Cloud Function `onJobCompleted`
         }
       }
       toast.success("¡Servicio finalizado, calificación aplicada y Garantía de 30 días activada!");
@@ -363,17 +345,7 @@ export function useBusinessLogic() {
         warrantyClaim: claimData
       });
 
-      // 1. Notificación directa al Técnico asignado
-      if (req.techUserId) {
-        await addDoc(collection(db, "notifications"), {
-          userId: req.techUserId,
-          title: "🛡️ ORDEN DE GARANTÍA: RETRABAJO SIN COSTO",
-          body: `El cliente ${req.clientName} activó la Garantía Mantech Protection en "${req.assetName}". Falla reportada: "${reason}". Debes coordinar visita de revisión correctiva sin costo de mano de obra (SLA 24h).`,
-          type: 'system',
-          createdAt: serverTimestamp(),
-          read: false
-        });
-      }
+      // 1. La notificación push directa al técnico asignado se dispara desde Cloud Function `onJobCompleted`
 
       // 2. Mensaje directo en el Chat Técnico-Cliente (reactiva el canal de comunicación)
       await addDoc(collection(db, "messages"), {
@@ -412,17 +384,7 @@ export function useBusinessLogic() {
       }
 
       await updateDoc(doc(db, "requests", requestId), updates);
-
-      await addDoc(collection(db, "notifications"), {
-        userId: req.clientId,
-        title: status === 'in_rework' ? "🛠️ Técnico en Camino por Garantía" : "✅ Garantía Posservicio Concluida",
-        body: status === 'in_rework'
-          ? `El especialista ${req.techName} confirmó la orden de retrabajo sin costo para ${req.assetName} y coordinará la atención.`
-          : `El especialista ${req.techName} certificó la resolución del retrabajo por garantía en ${req.assetName}.`,
-        type: 'system',
-        createdAt: serverTimestamp(),
-        read: false
-      });
+      // La notificación push al cliente por cambio de estado de garantía se dispara desde Cloud Function `onJobCompleted`
 
       await addDoc(collection(db, "messages"), {
         requestId,
@@ -665,20 +627,7 @@ export function useBusinessLogic() {
   const handleVerifyTechnician = async (techId: string, isVerified: boolean) => {
     try {
       await updateDoc(doc(db, "technicians", techId), { isVerified });
-      const techSnap = await getDoc(doc(db, "technicians", techId));
-      if (techSnap.exists()) {
-        const t = techSnap.data();
-        await addDoc(collection(db, "notifications"), {
-          userId: t.userId,
-          title: isVerified ? "✅ Perfil Verificado" : "⚠️ Verificación Suspendida",
-          body: isVerified
-            ? "¡Felicidades! Tu cuenta ha sido validada por el Centro de Control. Ya puedes recibir contratos de alta ingeniería."
-            : "Tu verificación ha sido removida por auditoría administrativa. Contacta a soporte.",
-          type: 'system',
-          createdAt: serverTimestamp(),
-          read: false
-        });
-      }
+      // La notificación push al técnico se dispara automáticamente desde Cloud Function `onTechnicianUpdated`
       toast.success(isVerified ? "Técnico Verificado" : "Verificación Removida");
     } catch (err) { console.error(err); }
   };
