@@ -734,7 +734,19 @@ service cloud.firestore {
 
     // 8. Videollamadas WebRTC (Señalización temporal)
     match /calls/{callId} {
-      allow read, write: if isSignedIn();
+      allow read, delete: if isSignedIn();
+      allow create, update: if isSignedIn() &&
+        request.resource.data.keys().hasOnly([
+          'offer', 'answer', 'caller', 'receiver', 'isVoiceOnly', 'ended', 'createdAt'
+        ]) &&
+        (!('offer' in request.resource.data) || request.resource.data.offer == null || (request.resource.data.offer is map && request.resource.data.offer.size() <= 5)) &&
+        (!('answer' in request.resource.data) || request.resource.data.answer == null || (request.resource.data.answer is map && request.resource.data.answer.size() <= 5)) &&
+        isValidOptionalString(request.resource.data, 'caller', 0, 150) &&
+        isValidOptionalString(request.resource.data, 'receiver', 0, 150) &&
+        (!('isVoiceOnly' in request.resource.data) || request.resource.data.isVoiceOnly is bool) &&
+        (!('ended' in request.resource.data) || request.resource.data.ended is bool) &&
+        (!('createdAt' in request.resource.data) || request.resource.data.createdAt is number || request.resource.data.createdAt is timestamp);
+
       match /{subCollection=**} {
         allow read, write: if isSignedIn();
       }
@@ -742,7 +754,19 @@ service cloud.firestore {
 
     // 9. Señales PTT y Radio en tiempo real (Protegido con Autenticación Obligatoria, auto-purgado inmediato)
     match /radio_signals/{signalId} {
-      allow read, create, update, delete: if isSignedIn();
+      allow read, delete: if isSignedIn();
+      allow create, update: if isSignedIn() &&
+        request.resource.data.senderId == request.auth.uid &&
+        request.resource.data.status in ['talking', 'broadcast'] &&
+        request.resource.data.keys().hasOnly([
+          'senderId', 'senderName', 'role', 'status', 'audioData', 'assetId', 'channelId', 'timestamp'
+        ]) &&
+        isValidOptionalString(request.resource.data, 'senderName', 0, 150) &&
+        isValidOptionalString(request.resource.data, 'role', 0, 60) &&
+        isValidOptionalString(request.resource.data, 'assetId', 0, 150) &&
+        isValidOptionalString(request.resource.data, 'channelId', 0, 150) &&
+        (!('audioData' in request.resource.data) || (request.resource.data.audioData is string && request.resource.data.audioData.size() <= 900000)) &&
+        (!('timestamp' in request.resource.data) || request.resource.data.timestamp is timestamp);
     }
 
     // 10. Recordatorios de Mantenimiento

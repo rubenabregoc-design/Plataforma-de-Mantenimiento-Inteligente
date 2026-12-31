@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { JobRequest } from '../types';
 import { X, CheckCircle2, Package, Download, MapPin, BadgeCheck, FileText, ShieldCheck, Clock, AlertTriangle } from 'lucide-react';
+import { downloadHtmlAsPdf } from '../utils/pdfExport';
 
 
 interface ServiceReportModalProps {
@@ -149,9 +150,7 @@ export default function ServiceReportModal({ isOpen, onClose, request }: Service
         </body>
       </html>
     `;
-    import('../utils/pdfExport').then(({ downloadHtmlAsPdf }) => {
-      downloadHtmlAsPdf(html, `Certificado_Servicio_${request.id.substring(0, 8).toUpperCase()}.pdf`);
-    });
+    downloadHtmlAsPdf(html, `Certificado_Servicio_${request.id.substring(0, 8).toUpperCase()}.pdf`);
   };
 
   return (

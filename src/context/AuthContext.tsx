@@ -390,11 +390,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         await updateDoc(doc(db, "users", user.uid), userPatch);
         setSubscription(downgradedSub);
-
-        if (isTech) {
-          const techId = userData.techId || `tech-${user.uid}`;
-          await updateDoc(doc(db, "technicians", techId), { plan: 'basic' }).catch(() => {});
-        }
+        // La degradación de `technicians/{techId}.plan` la ejecuta con Admin SDK la Cloud Function `cronMantechProSmartBot`
 
         const dedupId = `fcm_sub_downgrade_${user.uid}_${expiryIso}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 140);
         if (!localStorage.getItem(dedupId)) {
